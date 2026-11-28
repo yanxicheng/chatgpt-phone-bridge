@@ -80,7 +80,7 @@ flowchart LR
 | **电脑端中继** | `pc-bridge/` | 零第三方依赖 Node.js 守护进程；负责配置持久化、串行队列、UDP 自动发现、Wi-Fi/USB 故障切换 | HTTP `127.0.0.1:19765`<br>USB `127.0.0.1:19766`<br>UDP `19767` |
 | **手机端伴侣 App** | `android-companion/` | Kotlin Android App；提供本地 HTTP 接口、无障碍自动化操作官方 ChatGPT App、临时图片自动清理 | HTTP `0.0.0.0:19765`<br>UDP 广播 `19767` |
 
-完整的跨模块 HTTP / UDP 协议定义与错误码规范请参阅 [PROTOCOL.md](PROTOCOL.md)。
+完整的跨模块 HTTP / UDP 协议定义与错误码规范请参阅 [PROTOCOL.md](PROTOCOL.md)；三端实现细节、安全不变量与真机适配原理请参阅 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ---
 
@@ -208,6 +208,7 @@ chatgpt-phone-bridge/
 │   ├── start-bridge.ps1       # 启动本机中继
 │   ├── install-apk.ps1        # USB 安装 APK 并建立 adb forward
 │   └── probe-xiaomi.ps1       # 真机 UI 节点树探测校准脚本
+├── ARCHITECTURE.md            # 三端底层实现细节、安全不变量与真机踩坑总结
 └── PROTOCOL.md                # 跨模块 HTTP / UDP 协议与错误码规范
 ```
 
