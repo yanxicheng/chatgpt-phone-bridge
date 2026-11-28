@@ -122,6 +122,18 @@ textarea::placeholder { color: var(--subtle); }
 .merge-toggle input { accent-color: var(--primary); margin: 0; }
 .settings { border-block-start: 1px solid var(--border); padding-block-start: 9px; }
 .settings input { accent-color: var(--primary); }
+.compact-only { display: none; }
+.panel.compact { border-radius: 12px; }
+.panel.compact #panel-content { padding: 8px; gap: 6px; }
+.panel.compact .full-only { display: none !important; }
+.panel.compact .compact-only { display: inline-flex; align-items: center; gap: 5px; }
+.panel.compact textarea { min-height: 48px; max-height: 150px; padding: 7px 8px; border-radius: 8px; }
+.panel.compact button { min-height: 28px; padding: 3px 8px; font-size: 12px; border-radius: 7px; }
+.panel.compact .feedback { font-size: 12px; }
+.panel.compact .phone-attachments { padding: 4px 7px; font-size: 12px; }
+.panel.compact #image-count[data-empty="true"] { display: none; }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); flex: none; }
+.status-dot.ok { background: var(--primary); }
 .sr {
   position: absolute;
   width: 1px;
@@ -139,24 +151,27 @@ textarea::placeholder { color: var(--subtle); }
 </button>
 <section class="panel" id="panel" aria-labelledby="title" hidden>
   <div id="panel-content" class="stack">
-    <div class="row between">
+    <div class="row between full-only">
       <h2 id="title">手机接力</h2>
-      <button id="collapse" type="button" aria-label="收起手机接力">收起</button>
+      <div class="row">
+        <button id="toggle-compact" type="button" aria-label="切换到简约模式">简约</button>
+        <button id="collapse" type="button" aria-label="收起手机接力">收起</button>
+      </div>
     </div>
-    <div class="row" aria-live="polite">
+    <div class="row full-only" aria-live="polite">
       <span class="muted" id="connection-label">未连接</span>
       <span class="muted" id="queue">排队 —</span>
       <button class="end" id="refresh" type="button">刷新网页</button>
     </div>
-    <div id="refresh-check" class="stack" aria-labelledby="refresh-question" role="group" hidden>
+    <div id="refresh-check" class="stack full-only" aria-labelledby="refresh-question" role="group" hidden>
       <p class="feedback alert" id="refresh-question">刷新网页会清空浮窗草稿及图片。继续刷新？</p>
       <div class="row">
         <button id="refresh-cancel" type="button">取消</button>
         <button id="refresh-confirm" type="button">继续刷新</button>
       </div>
     </div>
-    <p class="session muted" id="session"></p>
-    <div class="row mode">
+    <p class="session muted full-only" id="session"></p>
+    <div class="row mode full-only">
       <span>会话模式</span>
       <button id="session-mode" type="button" role="switch" aria-checked="true"
         aria-describedby="session" aria-label="对齐当前会话 / 直发手机当前会话">对齐当前会话</button>
@@ -171,15 +186,19 @@ textarea::placeholder { color: var(--subtle); }
     <input id="file-picker" type="file" multiple hidden>
     <div class="row">
       <button id="add-image" type="button">添加图片</button>
-      <span class="muted" id="image-count">0 / 4</span>
+      <span class="muted" id="image-count" data-empty="true">0 / 4</span>
+      <button id="toggle-full" class="compact-only" type="button" aria-label="切换到完整模式" title="未连接 · 切回完整模式">
+        <span class="status-dot" id="compact-dot" aria-hidden="true"></span>完整
+      </button>
+      <button id="collapse-compact" class="compact-only" type="button" aria-label="收起手机接力">收起</button>
       <button class="primary end" id="send" type="button">发送</button>
     </div>
-    <div class="row">
+    <div class="row full-only">
       <button id="new-chat" type="button">新建会话</button>
       <button id="stop" type="button">停止生成</button>
       <button class="end" id="settings-button" type="button" aria-controls="settings" aria-expanded="false">设置</button>
     </div>
-    <form class="stack settings" id="settings" hidden>
+    <form class="stack settings full-only" id="settings" hidden>
       <div class="row between">
         <label for="send-shortcut">发送按键</label>
         <select id="send-shortcut">

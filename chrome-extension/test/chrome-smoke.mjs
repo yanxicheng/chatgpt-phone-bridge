@@ -323,6 +323,24 @@ try {
   await click('refresh');
   await click('refresh-confirm');
   await waitFor(() => navigations === 3, 'manual page reload');
+  await waitFor(async () => (await text('pill-status')) === 'Wi-Fi', 'page remounted for compact mode');
+  await click('open');
+  await waitFor(async () => (await frameBox()).width === 380, 'full panel width');
+  const fullHeight = (await frameBox()).height;
+  await click('toggle-compact');
+  await waitFor(async () => (await frameBox()).width === 300, 'compact panel width');
+  const compactHeight = (await frameBox()).height;
+  assert.ok(compactHeight < fullHeight - 100 && compactHeight < 140,
+    `expected compact height < 140 and much shorter than fullHeight=${fullHeight}, got ${compactHeight}`);
+  await value('message', '简约模式发送');
+  await click('send');
+  await waitFor(() => sends().at(-1)?.body?.text === '简约模式发送', 'compact mode send');
+  await waitFor(() => navigations === 4, 'auto reload after compact send');
+  await waitFor(async () => (await text('pill-status')) === 'Wi-Fi', 'page remounted keeping compact mode');
+  await click('open');
+  await waitFor(async () => (await frameBox()).width === 300, 'persisted compact panel width');
+  await click('toggle-full');
+  await waitFor(async () => (await frameBox()).width === 380, 'restored full panel width');
 
   const { targetId: popupTarget } = await cdp('Target.createTarget', { url: `chrome-extension://${extensionId}/popup.html` });
   const { sessionId: popupSession } = await cdp('Target.attachToTarget', { targetId: popupTarget, flatten: true });

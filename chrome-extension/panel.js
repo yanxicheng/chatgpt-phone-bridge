@@ -15,7 +15,10 @@
   const images = [];
   const MAX_IMAGE_COUNT = 4;
   const MAX_PAYLOAD_BYTES = 25 * 1024 * 1024;
+  const COMPACT_STORAGE_KEY = "chatgpt-phone-bridge:compact";
   let preferences = { sendShortcut: "enter", autoRefresh: false, alignSessionDefault: true };
+  let compactMode = false;
+  let feedbackTimer;
   let composing = false;
   let imeCommitUntil = 0;
   let draftRevision = 0;
@@ -83,9 +86,10 @@
   function reportSize() {
     const expanded = !dialog.hidden;
     const box = (expanded ? element("panel-content") : pill).getBoundingClientRect();
+    const expandedWidth = compactMode ? 300 : 380;
     controlPort?.postMessage({
       type: "resize", expanded,
-      width: expanded ? 380 : Math.min(380, Math.ceil(box.width)),
+      width: expanded ? expandedWidth : Math.min(380, Math.ceil(box.width)),
       height: Math.min(2048, Math.ceil(box.height) + (expanded ? 2 : 0))
     });
   }
@@ -93,10 +97,40 @@
   sizing.observe(pill);
   sizing.observe(element("panel-content"));
 
+  function setCompactMode(enabled, persist = true) {
+    compactMode = Boolean(enabled);
+    dialog.classList.toggle("compact", compactMode);
+    element("add-image").textContent = compactMode ? "+图" : "添加图片";
+    if (compactMode) {
+      settings.hidden = true;
+      settingsButton.setAttribute("aria-expanded", "false");
+    }
+    if (persist) {
+      try { localStorage.setItem(COMPACT_STORAGE_KEY, compactMode ? "1" : "0"); } catch {}
+    }
+    reportSize();
+  }
+
+  function collapsePanel() {
+    dialog.hidden = true;
+    pill.hidden = false;
+    pill.setAttribute("aria-expanded", "false");
+    pill.focus();
+  }
+
   function showFeedback(text, error = false) {
+    clearTimeout(feedbackTimer);
     feedback.textContent = text;
     feedback.classList.toggle("alert", error);
     feedback.hidden = !text;
+    if (text && !error && compactMode) {
+      feedbackTimer = setTimeout(() => {
+        if (!feedback.classList.contains("alert")) {
+          feedback.textContent = "";
+          feedback.hidden = true;
+        }
+      }, 3000);
+    }
   }
 
   function requiresAlignment() {
@@ -130,7 +164,9 @@
     sendButton.disabled = sending || readingImages > 0;
     sendButton.textContent = sending ? "发送中…" : "发送";
     element("add-image").disabled = images.length >= MAX_IMAGE_COUNT;
-    element("image-count").textContent = `${images.length} / ${MAX_IMAGE_COUNT}`;
+    const count = element("image-count");
+    count.textContent = `${images.length} / ${MAX_IMAGE_COUNT}`;
+    count.dataset.empty = String(images.length === 0);
   }
 
   function renderImages() {
@@ -215,6 +251,8 @@
       if (target.textContent !== text) target.textContent = text;
       target.classList.toggle("ok", label !== "未连接");
     }
+    element("compact-dot").classList.toggle("ok", label !== "未连接");
+    element("toggle-full").title = `${label} · 切回完整模式`;
     const queue = result.ok && Number.isInteger(result.queueLength) ? result.queueLength : "—";
     const queueElement = element("queue");
     const queueText = `排队 ${queue}`;
@@ -365,11 +403,15 @@
     void refreshStatus();
     if (settings.hidden) void loadConfig();
   });
-  element("collapse").addEventListener("click", () => {
-    dialog.hidden = true;
-    pill.hidden = false;
-    pill.setAttribute("aria-expanded", "false");
-    pill.focus();
+  element("collapse").addEventListener("click", collapsePanel);
+  element("collapse-compact").addEventListener("click", collapsePanel);
+  element("toggle-compact").addEventListener("click", () => {
+    setCompactMode(true);
+    message.focus({ preventScroll: true });
+  });
+  element("toggle-full").addEventListener("click", () => {
+    setCompactMode(false);
+    message.focus({ preventScroll: true });
   });
   sessionMode.addEventListener("click", () => {
     if (mergingPhoneAttachments()) {
@@ -473,6 +515,9 @@
   setInterval(() => {
     if (!document.hidden && dialog.hidden) void refreshStatus();
   }, 5000);
+  try {
+    if (localStorage.getItem(COMPACT_STORAGE_KEY) === "1") setCompactMode(true, false);
+  } catch {}
   updateSession();
   void loadConfig();
   void refreshStatus();
