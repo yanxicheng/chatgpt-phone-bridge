@@ -255,8 +255,6 @@
       autoRefresh: result.autoRefresh === true,
       alignSessionDefault: result.alignSessionDefault !== false
     };
-    element("shortcut").textContent = preferences.sendShortcut === "enter"
-      ? "Enter 发送 · Shift + Enter 换行" : "Ctrl + Enter 发送";
     updateSession();
   }
 

@@ -166,14 +166,13 @@ textarea::placeholder { color: var(--subtle); }
       <label class="merge-toggle"><input id="merge-phone-attachments" type="checkbox"> 合并发送</label>
     </div>
     <label class="sr" for="message">发给手机 ChatGPT 的消息</label>
-    <textarea id="message" placeholder="输入消息，也可粘贴图片" aria-describedby="shortcut"></textarea>
+    <textarea id="message" placeholder="输入消息，也可粘贴图片"></textarea>
     <ul class="attachments" id="attachments" aria-label="已附加图片" hidden></ul>
     <input id="file-picker" type="file" multiple hidden>
     <div class="row">
       <button id="add-image" type="button">添加图片</button>
       <span class="muted" id="image-count">0 / 4</span>
-      <span class="muted end" id="shortcut">Enter 发送 · Shift + Enter 换行</span>
-      <button class="primary" id="send" type="button">发送</button>
+      <button class="primary end" id="send" type="button">发送</button>
     </div>
     <div class="row">
       <button id="new-chat" type="button">新建会话</button>
