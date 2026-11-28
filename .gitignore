@@ -1,0 +1,33 @@
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Node / runtime artifacts
+node_modules/
+npm-debug.log*
+
+# Local bridge config (contains pairing token and LAN IP)
+pc-bridge/data/
+
+# UI probe dumps (may contain on-screen chat text)
+probe-output/*
+!probe-output/.gitignore
+
+# Android / Gradle caches, SDK path & build outputs
+android-companion/local.properties
+android-companion/.gradle/
+android-companion/.android/
+android-companion/.kotlin/
+android-companion/.local-gradle/
+android-companion/.local-runtime/
+android-companion/build/
+android-companion/app/build/
+*.apk
+*.aab
+*.keystore
+*.jks

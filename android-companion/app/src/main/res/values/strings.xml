@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ChatGPT 手机桥接</string>
+    <string name="accessibility_label">ChatGPT 桥接自动化</string>
+    <string name="accessibility_description">经本机配对授权后，在已解锁手机上的 ChatGPT 应用中自动操作输入框、图片选择器和发送按钮。</string>
+</resources>

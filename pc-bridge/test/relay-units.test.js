@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { createSocket } from 'node:dgram';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createAdb, usbSerials } from '../src/adb.js';
+import { createConfigStore, manualTarget } from '../src/config.js';
+import { createDiscovery } from '../src/discovery.js';
+import { createQueue } from '../src/queue.js';
+
+const testDirectory = fileURLToPath(new URL('./', import.meta.url));
+
+test('configuration persists all preferences, applies atomic patches and masks the pairing token', t => {
+  const temporary = mkdtempSync(join(testDirectory, '.config-test-'));
+  t.after(() => rmSync(temporary, { recursive: true }));
+  const file = join(temporary, 'data', 'config.json');
+  const config = createConfigStore(file);
+  assert.deepEqual(config.publicConfig(), {
+    ok: true, hasToken: false, tokenPreview: '', manualPhoneHost: '', preferTransport: 'wifi_first',
+    sendShortcut: 'enter', autoRefresh: false, alignSessionDefault: true,
+  });
+  const token = randomUUID().replaceAll('-', '');
+  const settings = {
+    manualPhoneHost: '192.168.0.14:18000', preferTransport: 'usb_first', sendShortcut: 'ctrl_enter',
+    autoRefresh: true, alignSessionDefault: false,
+  };
+  assert.deepEqual(config.update({ token, ...settings }), {
+    ok: true, hasToken: true, tokenPreview: `${token.slice(0, 4)}...${token.slice(-4)}`, ...settings,
+  });
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { token, ...settings });
+  assert.deepEqual(createConfigStore(file).get(), { token, ...settings });
+  assert.throws(() => config.update({ autoRefresh: false, token: 'x' }), /32 lowercase/);
+  assert.throws(() => config.update(JSON.parse('{"__proto__":{}}')), /Unknown config/);
+  assert.deepEqual(config.get(), { token, ...settings });
+  assert.equal(config.update({ token: '', sendShortcut: 'enter' }).hasToken, false);
+  assert.equal(createConfigStore(file).get().token, '');
+});
+
+test('manual target normalizes host, optional port and HTTP syntax', () => {
+  assert.equal(manualTarget('phone.local'), 'http://phone.local:19765');
+  assert.equal(manualTarget('http://127.0.0.1:80/'), 'http://127.0.0.1:80');
+  assert.equal(manualTarget('[::1]:20401'), 'http://[::1]:20401');
+  for (const invalid of ['http://me@phone.local', 'phone.local/p', 'https://phone.local', 'phone.local:0',
+    'phone.local:65536', 'phone.local#fragment', 'phone.local?query', 'phone.local:']) {
+    assert.throws(() => manualTarget(invalid), TypeError);
+  }
+});
+
+const beacon = { service: 'chatgpt-phone-bridge', version: 1, port: 19765, deviceModel: 'Xiaomi', ip: '10.0.0.5' };
+
+test('discovery ignores invalid and incompatible packets and expires by receiver time', () => {
+  let now = 1000;
+  const discovery = createDiscovery({ now: () => now });
+  const sender = { address: '192.168.0.42' };
+  const pack = value => Buffer.from(JSON.stringify(value));
+  assert.equal(discovery.getLatest(), null);
+  assert.equal(discovery.record(Buffer.from('{'), sender), false);
+  assert.equal(discovery.record(pack({ ...beacon, service: 'other' }), sender), false);
+  assert.equal(discovery.record(pack({ ...beacon, version: '1' }), sender), false);
+  assert.equal(discovery.record(pack({ ...beacon, port: 19766 }), sender), false);
+  assert.equal(discovery.record(pack(beacon), { address: '::1' }), false);
+  assert.equal(discovery.record(pack(beacon), sender), true);
+  assert.deepEqual(discovery.getLatest(), {
+    ip: sender.address, port: 19765, deviceModel: 'Xiaomi', lastSeenAt: new Date(now).toISOString(),
+  });
+  now += 11_999;
+  assert.ok(discovery.getLatest());
+  now++;
+  assert.equal(discovery.getLatest(), null);
+});
+
+test('discovery listens for real IPv4 UDP datagrams', { timeout: 3000 }, async t => {
+  let received;
+  const discovery = createDiscovery({ port: 0, now: () => { received?.(); return 1000; } });
+  t.after(() => discovery.close());
+  const { port } = await discovery.start();
+  const client = createSocket('udp4');
+  t.after(() => client.close());
+  const arrived = new Promise(resolve => { received = resolve; });
+  client.send(Buffer.from(JSON.stringify(beacon)), port, '127.0.0.1');
+  await arrived;
+  assert.equal(discovery.getLatest().ip, '127.0.0.1');
+});
+
+const deviceOutput = [
+  'List of devices attached', 'emulator-5554 device', '192.168.1.10:5555 device',
+  'adb-1234z._adb-tls-connect._tcp. device', 'USB_DENIED unauthorized', 'USB_OFFLINE offline',
+  'USB_VALID device product:xiaomi model:2410DPN6CC', '',
+].join('\r\n');
+
+test('ADB detects only online USB devices and creates a non-clobbering forward once for concurrent callers', async () => {
+  assert.deepEqual(usbSerials(deviceOutput), ['USB_VALID']);
+  let forwards = '';
+  const calls = [];
+  const adb = createAdb({
+    executable: 'adb.exe',
+    localAppData: 'test-local-app-data',
+    execute: async (command, args) => {
+      calls.push([command, ...args]);
+      if (command === 'adb.exe') throw Object.assign(new Error(), { code: 'ENOENT' });
+      if (args[0] === 'devices') return deviceOutput;
+      if (args[0] === 'forward') return forwards;
+      forwards = 'USB_VALID tcp:19766 tcp:19765\r\n';
+      return '';
+    },
+  });
+  assert.deepEqual(await adb.getStatus(), { connected: true, serial: 'USB_VALID', forwardReady: false });
+  assert.deepEqual(await Promise.all([adb.prepare(), adb.prepare()]), [true, true]);
+  assert.deepEqual(await adb.getStatus(), { connected: true, serial: 'USB_VALID', forwardReady: true });
+  assert.equal(await adb.prepare(), true);
+  const mutations = calls.filter(([, arg]) => arg === '-s');
+  assert.deepEqual(mutations, [[join('test-local-app-data', 'Android', 'Sdk', 'platform-tools', 'adb.exe'),
+    '-s', 'USB_VALID', 'forward', '--no-rebind', 'tcp:19766', 'tcp:19765']]);
+});
+
+test('ADB reports missing and conflicting USB forwards without rewiring another process', async () => {
+  const unavailable = createAdb({ execute: async () => { throw Object.assign(new Error(), { code: 'ENOENT' }); } });
+  assert.deepEqual(await unavailable.getStatus(), { connected: false, serial: null, forwardReady: false });
+  assert.equal(await unavailable.prepare(), false);
+  const conflicting = createAdb({ execute: async (_command, args) => {
+    if (args[0] === 'devices') return deviceOutput;
+    if (args[0] === 'forward') return 'some_other_serial tcp:19766 tcp:1';
+    assert.ok(args.includes('--no-rebind'));
+    throw new Error('cannot rebind');
+  } });
+  assert.deepEqual(await conflicting.getStatus(), { connected: true, serial: 'USB_VALID', forwardReady: false });
+  assert.equal(await conflicting.prepare(), false);
+});
+
+test('the FIFO queue exposes outstanding work and advances after a rejected job', async () => {
+  const events = [];
+  const queue = createQueue();
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const failed = queue.enqueue(async () => {
+    events.push('first');
+    await pending;
+    throw new Error('first failed');
+  });
+  const success = queue.enqueue(() => events.push('second'));
+  assert.equal(queue.length, 2);
+  await Promise.resolve();
+  assert.deepEqual(events, ['first']);
+  release();
+  await assert.rejects(failed, /first failed/);
+  await success;
+  assert.deepEqual(events, ['first', 'second']);
+  assert.equal(queue.length, 0);
+});

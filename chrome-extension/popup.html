@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChatGPT 手机接力</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --text: #192a25;
+      --subtle: #4e615a;
+      --surface: #fff;
+      --control: #f2f7f4;
+      --border: #b9c9c1;
+      --primary: #116748;
+      --primary-text: #fff;
+      --alert: #9e3c18;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --text: #e8f1ec;
+        --subtle: #aebbaf;
+        --surface: #1a2521;
+        --control: #25342e;
+        --border: #50665b;
+        --primary: #86dbb1;
+        --primary-text: #12291d;
+        --alert: #ffb096;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { width: 310px; margin: 0; padding: 15px; font: 14px/1.45 system-ui, sans-serif; color: var(--text); background: var(--surface); }
+    h1 { margin: 0 0 10px; font-size: 17px; }
+    p { margin: 0; }
+    .status { display: flex; align-items: center; gap: 8px; border-block-end: 1px solid var(--border); padding-bottom: 10px; }
+    .status button { margin-inline-start: auto; }
+    fieldset { display: grid; gap: 6px; min-width: 0; margin: 10px 0 0; padding: 0; border: 0; }
+    input, select, button { border: 1px solid var(--border); border-radius: 7px; color: inherit; background: var(--control); font: inherit; min-height: 33px; padding: 5px 8px; }
+    input { width: 100%; }
+    input::placeholder { color: var(--subtle); }
+    label { margin-top: 4px; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; opacity: .55; }
+    :focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+    .muted { color: var(--subtle); font-size: 12px; }
+    .ok { color: var(--primary); }
+    .alert { color: var(--alert); }
+    .save { justify-self: start; margin-top: 5px; border-color: var(--primary); background: var(--primary); color: var(--primary-text); font-weight: 600; }
+    #feedback:not([hidden]) { margin-top: 9px; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>ChatGPT 手机接力</h1>
+  <div class="status">
+    <span id="connection" role="status">未连接</span>
+    <span id="queue" class="muted">排队 —</span>
+    <button id="refresh" type="button">刷新</button>
+  </div>
+  <form id="pairing">
+    <fieldset id="fields" disabled>
+      <label for="token">配对令牌</label>
+      <input id="token" type="password" placeholder="输入手机显示的 32 位令牌" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="token-status">
+      <p class="muted" id="token-status"></p>
+      <label for="host">手动手机地址</label>
+      <input id="host" type="text" placeholder="留空以自动发现，例如 192.168.1.23" autocomplete="off" autocapitalize="none" spellcheck="false">
+      <label for="prefer-transport">优先连接</label>
+      <select id="prefer-transport">
+        <option value="wifi_first">Wi-Fi 优先</option>
+        <option value="usb_first">USB 优先</option>
+      </select>
+      <button class="save" id="save" type="submit">保存</button>
+    </fieldset>
+  </form>
+  <p id="feedback" role="status" hidden></p>
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
