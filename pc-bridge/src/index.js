@@ -1,6 +1,7 @@
 import { createAdb } from './adb.js';
 import { createConfigStore } from './config.js';
 import { createDiscovery } from './discovery.js';
+import { createGatewayDetector } from './gateway.js';
 import { createBridgeServer } from './server.js';
 
 const host = '127.0.0.1';
@@ -13,7 +14,7 @@ try {
   }
   const config = createConfigStore();
   const discovery = createDiscovery({ onError: error => console.error(`LAN discovery error (${error.code}).`) });
-  const server = createBridgeServer({ config, discovery, adb: createAdb() });
+  const server = createBridgeServer({ config, discovery, adb: createAdb(), gateway: createGatewayDetector() });
   server.once('error', error => {
     console.error(`Could not start the local HTTP bridge (${error.code}).`);
     process.exitCode = 1;

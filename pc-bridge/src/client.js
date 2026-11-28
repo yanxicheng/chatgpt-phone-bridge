@@ -3,6 +3,7 @@ import { usbTarget } from './adb.js';
 import { manualTarget } from './config.js';
 
 const connectionTimeoutMs = 2000;
+const failedTargetCooldownMs = 30_000;
 export const maxBodyBytes = 25 * 1024 * 1024;
 const protectedErrors = {
   400: 'INVALID_REQUEST',
@@ -104,15 +105,45 @@ function phoneRequest({ method, path, target, token, payload, timeoutMs, ownPort
   });
 }
 
-export function createPhoneClient({ config, discovery, adb, ownPort = () => undefined }) {
-  async function forward(method, path, body, settings = config.get(), discovered = discovery.getLatest()) {
-    const targets = [];
-    if (settings.manualPhoneHost) targets.push(['manual', manualTarget(settings.manualPhoneHost)]);
-    if (settings.preferTransport === 'wifi_first' && discovered) {
-      const wifiTarget = `http://${discovered.ip}:${discovered.port}`;
-      if (wifiTarget !== targets[0]?.[1]) targets.push(['wifi', wifiTarget]);
+export function createPhoneClient({ config, discovery, adb, gateway = null, now = Date.now, ownPort = () => undefined }) {
+  const failedAt = new Map();
+  let lastManualHost = '';
+
+  function isCooledDown(target) {
+    const timestamp = failedAt.get(target);
+    if (!timestamp) return false;
+    if (now() - timestamp >= failedTargetCooldownMs) {
+      failedAt.delete(target);
+      return false;
     }
-    targets.push(['usb', adb.target ?? usbTarget]);
+    return true;
+  }
+
+  function addUnique(list, seen, transport, target) {
+    if (!target || seen.has(target)) return;
+    seen.add(target);
+    list.push([transport, target]);
+  }
+
+  async function forward(method, path, body, settings = config.get(), discovered = discovery.getLatest()) {
+    if (settings.manualPhoneHost !== lastManualHost) {
+      if (lastManualHost) failedAt.delete(manualTarget(lastManualHost));
+      if (settings.manualPhoneHost) failedAt.delete(manualTarget(settings.manualPhoneHost));
+      lastManualHost = settings.manualPhoneHost;
+    }
+
+    const candidates = [];
+    const seen = new Set();
+    const manualUrl = settings.manualPhoneHost ? manualTarget(settings.manualPhoneHost) : null;
+    const wifiUrl = settings.preferTransport === 'wifi_first' && discovered
+      ? `http://${discovered.ip}:${discovered.port}` : null;
+    const cachedGatewayUrl = settings.preferTransport === 'wifi_first' ? gateway?.getCached() ?? null : null;
+
+    const demoteManual = Boolean(manualUrl && isCooledDown(manualUrl) && (wifiUrl || cachedGatewayUrl));
+    if (!demoteManual && manualUrl) addUnique(candidates, seen, 'manual', manualUrl);
+    if (wifiUrl) addUnique(candidates, seen, 'wifi', wifiUrl);
+    if (cachedGatewayUrl) addUnique(candidates, seen, 'wifi', cachedGatewayUrl);
+    if (demoteManual && manualUrl) addUnique(candidates, seen, 'manual', manualUrl);
 
     const payload = body === undefined ? undefined : JSON.stringify(body);
     if (payload !== undefined && Buffer.byteLength(payload) > maxBodyBytes) {
@@ -120,25 +151,54 @@ export function createPhoneClient({ config, discovery, adb, ownPort = () => unde
     }
     const timeoutMs = path === '/api/send' ? (body?.timeoutMs ?? 60_000) + 5000
       : path === '/api/action/new-chat' || path === '/api/action/stop' ? 20_000 : 4500;
-    for (const [transport, target] of targets) {
-      if (transport === 'usb' && !(await adb.prepare())) continue;
+
+    async function tryTarget(transport, target) {
       try {
         const result = await phoneRequest({ method, path, target, token: settings.token, payload, timeoutMs, ownPort });
-        return { ...result, transport, target };
+        failedAt.delete(target);
+        return { outcome: 'done', response: { ...result, transport, target } };
       } catch (failure) {
-        if (method !== 'POST' || !failure.dispatched) continue;
-        // v1 request IDs do not provide idempotency across transports after a command reaches the phone.
-        return {
-          statusCode: failure.timedOut ? 504 : 503,
-          body: {
-            ok: false,
-            code: failure.timedOut ? 'TIMEOUT' : 'PHONE_DISCONNECTED',
-            message: 'The phone outcome is unknown. Check ChatGPT on the phone before retrying.',
-          },
-          transport,
-          target,
-        };
+        if (method === 'POST' && failure.dispatched) {
+          // v1 request IDs do not provide idempotency across transports after a command reaches the phone.
+          return {
+            outcome: 'done',
+            response: {
+              statusCode: failure.timedOut ? 504 : 503,
+              body: {
+                ok: false,
+                code: failure.timedOut ? 'TIMEOUT' : 'PHONE_DISCONNECTED',
+                message: 'The phone outcome is unknown. Check ChatGPT on the phone before retrying.',
+              },
+              transport,
+              target,
+            },
+          };
+        }
+        failedAt.set(target, now());
+        if (target === cachedGatewayUrl) gateway?.invalidate(target);
+        return { outcome: 'continue' };
       }
+    }
+
+    for (const [transport, target] of candidates) {
+      const attempt = await tryTarget(transport, target);
+      if (attempt.outcome === 'done') return attempt.response;
+    }
+
+    if (settings.preferTransport === 'wifi_first' && gateway) {
+      const detectedGateway = await gateway.detect({ ownPort, exclude: seen });
+      if (detectedGateway && !seen.has(detectedGateway)) {
+        seen.add(detectedGateway);
+        const attempt = await tryTarget('wifi', detectedGateway);
+        if (attempt.outcome === 'done') return attempt.response;
+        gateway.invalidate(detectedGateway);
+      }
+    }
+
+    const usbUrl = adb.target ?? usbTarget;
+    if (!seen.has(usbUrl) && await adb.prepare()) {
+      const attempt = await tryTarget('usb', usbUrl);
+      if (attempt.outcome === 'done') return attempt.response;
     }
 
     return {

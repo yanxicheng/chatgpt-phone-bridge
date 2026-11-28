@@ -8,6 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { createAdb, usbSerials } from '../src/adb.js';
 import { createConfigStore, manualTarget } from '../src/config.js';
 import { createDiscovery } from '../src/discovery.js';
+import {
+  createGatewayDetector,
+  isPrivateIPv4,
+  parseLinuxProcRouteGateways,
+  parseMacRouteGateways,
+  parseWindowsRouteGateways,
+} from '../src/gateway.js';
 import { createQueue } from '../src/queue.js';
 
 const testDirectory = fileURLToPath(new URL('./', import.meta.url));
@@ -148,4 +155,69 @@ test('the FIFO queue exposes outstanding work and advances after a rejected job'
   await success;
   assert.deepEqual(events, ['first', 'second']);
   assert.equal(queue.length, 0);
+});
+
+test('gateway route parsers extract active private IPv4 gateways and ignore persistent or public routes', () => {
+  assert.equal(isPrivateIPv4('192.168.43.1'), true);
+  assert.equal(isPrivateIPv4('10.195.111.254'), true);
+  assert.equal(isPrivateIPv4('172.20.10.1'), true);
+  assert.equal(isPrivateIPv4('127.0.0.1'), false);
+  assert.equal(isPrivateIPv4('8.8.8.8'), false);
+  assert.equal(isPrivateIPv4('172.32.0.1'), false);
+
+  const windowsOutput = [
+    'IPv4 Route Table',
+    '===========================================================================',
+    'Active Routes:',
+    'Network Destination        Netmask          Gateway       Interface  Metric',
+    '          0.0.0.0          0.0.0.0   10.195.111.254    10.195.103.94     55',
+    '          0.0.0.0          0.0.0.0     192.168.43.1   192.168.43.100     25',
+    '          0.0.0.0          0.0.0.0          8.8.8.8        1.2.3.4       10',
+    '===========================================================================',
+    'Persistent Routes:',
+    '  Network Address          Netmask  Gateway Address  Metric',
+    '          0.0.0.0          0.0.0.0    10.100.23.254  Default',
+  ].join('\r\n');
+  assert.deepEqual(parseWindowsRouteGateways(windowsOutput), ['192.168.43.1', '10.195.111.254']);
+
+  const linuxProc = [
+    'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask',
+    'wlan0\t00000000\t012BA8C0\t0003\t0\t0\t600\t00000000',
+    'eth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000',
+    'wlan0\t002BA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF',
+  ].join('\n');
+  assert.deepEqual(parseLinuxProcRouteGateways(linuxProc), ['192.168.0.1', '192.168.43.1']);
+  assert.deepEqual(parseMacRouteGateways('   route to: default\n    gateway: 172.20.10.1\n'), ['172.20.10.1']);
+});
+
+test('gateway detector caches verified hotspot bridges, respects miss cooldown and invalidates on disconnect', async () => {
+  let now = 10_000;
+  let probes = 0;
+  let reachable = true;
+  const detector = createGatewayDetector({
+    now: () => now,
+    listGateways: async () => ['192.168.43.1'],
+    probe: async target => {
+      probes += 1;
+      return reachable ? { target, deviceModel: 'Xiaomi 15 Pro' } : null;
+    },
+  });
+  assert.equal(detector.getCached(), null);
+  assert.equal(await detector.detect(), 'http://192.168.43.1:19765');
+  assert.equal(probes, 1);
+  assert.equal(await detector.detect(), 'http://192.168.43.1:19765');
+  assert.equal(probes, 1);
+
+  detector.invalidate('http://192.168.43.1:19765');
+  assert.equal(detector.getCached(), null);
+  reachable = false;
+  assert.equal(await detector.detect(), null);
+  assert.equal(probes, 2);
+  assert.equal(await detector.detect(), null);
+  assert.equal(probes, 2);
+
+  now += 5000;
+  reachable = true;
+  assert.equal(await detector.detect(), 'http://192.168.43.1:19765');
+  assert.equal(probes, 3);
 });

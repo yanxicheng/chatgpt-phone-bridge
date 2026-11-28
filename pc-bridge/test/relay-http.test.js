@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createConfigStore } from '../src/config.js';
+import { createGatewayDetector, probeBridgeHealth } from '../src/gateway.js';
 import { createBridgeServer } from '../src/server.js';
 
 const token = '00112233445566778899aabbccddeeff';
@@ -48,7 +49,7 @@ function phoneJson(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-async function makeBridge(t, settings = {}, { wifi, usb } = {}) {
+async function makeBridge(t, settings = {}, { wifi, usb, gateway = null, now = Date.now } = {}) {
   const directory = mkdtempSync(join(testDirectory, '.http-test-'));
   t.after(() => rmSync(directory, { recursive: true }));
   const config = createConfigStore(join(directory, 'data', 'config.json'));
@@ -62,6 +63,7 @@ async function makeBridge(t, settings = {}, { wifi, usb } = {}) {
     config, discovery: { getLatest: () => discoveredWifi },
     adb: { target: usb, getStatus: async () => usb ? usbReady : disconnected,
       prepare: async () => { prepares++; return Boolean(usb); } },
+    gateway, now,
   }));
   return { url, config, discoveredWifi, get prepares() { return prepares; } };
 }
@@ -302,4 +304,47 @@ test('unreachable targets expose a disconnected status and protocol 503', async 
   const sent = await call(bridge, '/api/send', { text: 'No phone' });
   assert.equal(sent.status, 503);
   assert.equal(sent.body.code, 'PHONE_DISCONNECTED');
+});
+
+test('stale manual host cools down automatically and falls through to verified hotspot gateway without leaking token', async t => {
+  const closedServer = createServer();
+  const staleManualUrl = await listen(t, closedServer);
+  await new Promise(resolve => closedServer.close(resolve));
+
+  const hotspotPhone = await makePhone(t, (item, res) => {
+    if (item.path === '/api/health') {
+      phoneJson(res, 200, { ok: true, service: 'chatgpt-phone-bridge', version: 1, deviceModel: 'Xiaomi Hotspot' });
+      return true;
+    }
+    return false;
+  });
+  const hotspotPort = Number(new URL(hotspotPhone.url).port);
+  let now = 50_000;
+  let healthProbes = 0;
+  const gateway = createGatewayDetector({
+    port: hotspotPort,
+    now: () => now,
+    listGateways: async () => ['127.0.0.1'],
+    probe: async (target, options) => {
+      healthProbes += 1;
+      return probeBridgeHealth(target, options);
+    },
+  });
+
+  const bridge = await makeBridge(t, { token, manualPhoneHost: staleManualUrl }, { gateway, now: () => now });
+  const first = await call(bridge, '/api/send', { text: 'Via phone hotspot' });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.transportUsed, 'wifi');
+  assert.equal(healthProbes, 1);
+  assert.equal(hotspotPhone.requests[0].path, '/api/health');
+  assert.equal(hotspotPhone.requests[0].authorization, undefined);
+  assert.equal(hotspotPhone.requests[1].path, '/api/send');
+  assert.equal(hotspotPhone.requests[1].authorization, `Bearer ${token}`);
+
+  // Subsequent requests reuse cached hotspot target without re-probing or retrying cooled-down manual host.
+  const second = await call(bridge, '/api/status');
+  assert.equal(second.status, 200);
+  assert.equal(second.body.transport, 'wifi');
+  assert.equal(second.body.activeTarget, hotspotPhone.url);
+  assert.equal(healthProbes, 1);
 });

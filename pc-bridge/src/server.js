@@ -115,9 +115,9 @@ function sendPayload(body, settings) {
   };
 }
 
-export function createBridgeServer({ config, discovery, adb }) {
+export function createBridgeServer({ config, discovery, adb, gateway = null, now = Date.now }) {
   const queue = createQueue();
-  const client = createPhoneClient({ config, discovery, adb, ownPort: () => server.address()?.port });
+  const client = createPhoneClient({ config, discovery, adb, gateway, now, ownPort: () => server.address()?.port });
   const server = createServer(async (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('Vary', 'Origin');

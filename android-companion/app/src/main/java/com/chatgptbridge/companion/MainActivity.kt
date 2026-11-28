@@ -24,6 +24,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.net.Inet4Address
+import java.net.NetworkInterface
 
 class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
@@ -107,7 +108,12 @@ class MainActivity : Activity() {
         serviceStatus.text = if (state.running) "服务运行中" else "服务已停止"
         serviceButton.text = if (state.running) "停止桥接" else "启动桥接"
         val address = wifiIpv4()
-        endpoint.text = if (address == null) "Wi-Fi 未取得 IPv4 地址" else "Wi-Fi $address:$HTTP_PORT"
+        val hotspot = if (address == null) hotspotOrLanIpv4() else null
+        endpoint.text = when {
+            address != null -> "Wi-Fi $address:$HTTP_PORT"
+            hotspot != null -> "热点/局域网 $hotspot:$HTTP_PORT"
+            else -> "未取得局域网 IPv4 地址"
+        }
         token.text = state.auth.token
         accessibility.text = if (ChatGptAccessibilityService.instance == null) "无障碍未启用" else "无障碍已启用"
         lastResult.text = "最近结果  ${state.lastResult}"
@@ -121,6 +127,34 @@ class MainActivity : Activity() {
             }
             connectivity.getLinkProperties(network)?.linkAddresses?.firstOrNull { it.address is Inet4Address }?.address?.hostAddress
         }
+    }
+
+    private fun hotspotOrLanIpv4(): String? {
+        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }.getOrDefault(emptyList())
+        val candidates = interfaces
+            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+            .flatMap { iface ->
+                val name = iface.name.orEmpty().lowercase()
+                val priority = when {
+                    name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") -> 0
+                    name.startsWith("wlan") || name.startsWith("rndis") || name.startsWith("usb") -> 1
+                    name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("tun") -> 9
+                    else -> 2
+                }
+                iface.inetAddresses.toList()
+                    .filterIsInstance<Inet4Address>()
+                    .mapNotNull { addr -> addr.hostAddress?.takeIf { isPrivateIpv4(addr) }?.let { priority to it } }
+            }
+            .filter { it.first < 9 }
+            .sortedBy { it.first }
+        return candidates.firstOrNull()?.second
+    }
+
+    private fun isPrivateIpv4(address: Inet4Address): Boolean {
+        val bytes = address.address
+        val a = bytes[0].toInt() and 0xFF
+        val b = bytes[1].toInt() and 0xFF
+        return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
     }
 
     private fun copyToken() {
