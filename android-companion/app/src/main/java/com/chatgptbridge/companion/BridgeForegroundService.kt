@@ -16,6 +16,7 @@ import kotlin.concurrent.thread
 internal class PhoneState private constructor(context: Context) {
     val auth = AuthManager(context)
     val images = TempImageStore(context)
+    val files = TempFileStore(context)
     private val prefs = context.getSharedPreferences("bridge", Context.MODE_PRIVATE)
     @Volatile var keepScreenOn = prefs.getBoolean("keepScreenOn", false)
         private set
@@ -59,6 +60,7 @@ class BridgeForegroundService : Service() {
         beacon = LanBeaconSender(Build.MODEL)
         thread(name = "bridge-startup", isDaemon = true) {
             state.images.sweep()
+            state.files.sweep()
             synchronized(lifecycleLock) {
                 if (closed) return@thread
                 try {

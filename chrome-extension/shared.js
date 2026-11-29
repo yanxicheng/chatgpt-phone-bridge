@@ -12,6 +12,8 @@
     CHATGPT_NOT_INSTALLED: "手机上未安装 ChatGPT。",
     UI_NODE_NOT_FOUND: "手机上未找到需要的 ChatGPT 控件。",
     IMAGE_ATTACH_FAILED: "手机未能附加图片。请检查手机上的对话和图片。",
+    FILE_ATTACH_FAILED: "手机未能附加文件。请检查手机上的 ChatGPT 和文件选择器。",
+    FILE_TOO_LARGE: "单个文件超过 512 MiB 上限。",
     INVALID_REQUEST: "请求内容或设置无效。",
     PAYLOAD_TOO_LARGE: "消息和图片合计超过 25 MiB，请减少内容。",
     TIMEOUT: "请求超时。请先在手机上确认结果再重试。"

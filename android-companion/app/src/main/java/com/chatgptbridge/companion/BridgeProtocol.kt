@@ -15,6 +15,8 @@ internal const val BRIDGE_NAME = "chatgpt-phone-bridge"
 internal const val HTTP_PORT = 19765
 internal const val BEACON_PORT = 19767
 internal const val MAX_BODY_BYTES = 25 * 1024 * 1024
+internal const val MAX_STAGE_FILE_BYTES = 512L * 1024L * 1024L
+internal const val MAX_ATTACHMENTS = 4
 
 internal val bridgeJson = GsonBuilder().setStrictness(Strictness.STRICT).disableHtmlEscaping().create()
 
@@ -40,6 +42,7 @@ internal enum class FailureCode(val status: Int, val message: String) {
     CHATGPT_BUSY(409, "ChatGPT is busy."),
     UI_NODE_NOT_FOUND(500, "A required ChatGPT UI element could not be located."),
     IMAGE_ATTACH_FAILED(500, "The requested images could not be confirmed in the ChatGPT composer."),
+    FILE_ATTACH_FAILED(500, "The requested files could not be attached in the ChatGPT composer."),
     TIMEOUT(504, "The operation exceeded its timeout."),
 }
 
@@ -67,6 +70,7 @@ internal data class SendRequest(
     val requestId: String,
     val text: String,
     val images: List<UploadedImage>,
+    val stagedFiles: List<String> = emptyList(),
     val conversation: ConversationLink?,
     val alignSession: Boolean,
     val preserveExistingAttachments: Boolean,
@@ -82,7 +86,14 @@ internal data class SendRequest(
             val text = input.optionalString("text") ?: ""
             val imagesValue = input.get("images")
             val images = if (imagesValue == null) JsonArray() else imagesValue.takeIf(JsonElement::isJsonArray)?.asJsonArray ?: invalid()
-            if (images.size() > 4 || (text.isBlank() && images.isEmpty())) invalid()
+            val stagedValue = input.get("stagedFiles")
+            val stagedArray = if (stagedValue == null) JsonArray() else stagedValue.takeIf(JsonElement::isJsonArray)?.asJsonArray ?: invalid()
+            val stagedFiles = stagedArray.map { entry ->
+                if (!entry.isJsonPrimitive || !entry.asJsonPrimitive.isString) invalid()
+                entry.asString.trim().takeIf { it.isNotEmpty() && it.length <= 128 } ?: invalid()
+            }
+            if (stagedFiles.distinct().size != stagedFiles.size) invalid()
+            if (images.size() + stagedFiles.size > MAX_ATTACHMENTS || (text.isBlank() && images.isEmpty() && stagedFiles.isEmpty())) invalid()
             val uploads = images.map { entry ->
                 val image = entry.takeIf(JsonElement::isJsonObject)?.asJsonObject ?: invalid()
                 val name = image.string("name").takeIf { it.isNotBlank() && it.length <= 255 } ?: invalid()
@@ -101,15 +112,17 @@ internal data class SendRequest(
             if (align && !preserveExistingAttachments && conversation == null) {
                 throw BridgeFailure(FailureCode.SESSION_ALIGN_FAILED)
             }
+            val defaultTimeout = if (stagedFiles.isNotEmpty()) 180_000L else 60_000L
             val timeout = input.get("timeoutMs")?.let {
                 val value = it.takeIf(JsonElement::isJsonPrimitive)?.asJsonPrimitive ?: invalid()
                 if (!value.isNumber) invalid()
                 value.asString.toLongOrNull()?.takeIf { ms -> ms > 0 } ?: invalid()
-            } ?: 60_000L
+            } ?: defaultTimeout
             return SendRequest(
                 requestId = requestId,
                 text = text,
                 images = uploads,
+                stagedFiles = stagedFiles,
                 conversation = conversation,
                 alignSession = align,
                 preserveExistingAttachments = preserveExistingAttachments,

@@ -7,14 +7,16 @@
   const message = element("message");
   const sessionMode = element("session-mode");
   const picker = element("file-picker");
-  picker.accept = imageTypes.join(",");
   const sendButton = element("send");
   const settings = element("settings");
   const settingsButton = element("settings-button");
   const feedback = element("feedback");
-  const images = [];
-  const MAX_IMAGE_COUNT = 4;
+  const attachments = [];
+  const RELAY_ROOT = "http://127.0.0.1:19765";
+  const MAX_ATTACHMENT_COUNT = 4;
+  const MAX_INLINE_IMAGE_BYTES = 15 * 1024 * 1024;
   const MAX_PAYLOAD_BYTES = 25 * 1024 * 1024;
+  const MAX_FILE_BYTES = 512 * 1024 * 1024;
   const COMPACT_STORAGE_KEY = "chatgpt-phone-bridge:compact";
   let preferences = { sendShortcut: "enter", autoRefresh: false, alignSessionDefault: true };
   let compactMode = false;
@@ -100,7 +102,7 @@
   function setCompactMode(enabled, persist = true) {
     compactMode = Boolean(enabled);
     dialog.classList.toggle("compact", compactMode);
-    element("add-image").textContent = compactMode ? "+图" : "添加图片";
+    element("add-image").textContent = compactMode ? "+附件" : "添加附件";
     if (compactMode) {
       settings.hidden = true;
       settingsButton.setAttribute("aria-expanded", "false");
@@ -160,37 +162,99 @@
     session.classList.toggle("alert", aligned && !url);
   }
 
+  function formatBytes(bytes) {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(bytes >= 100 * 1024 * 1024 ? 0 : 1)} MB`;
+    if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${bytes} B`;
+  }
+
+  function cancelStagedIds(stagedIds) {
+    if (!stagedIds.length) return;
+    void fetch(`${RELAY_ROOT}/api/stage-file/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ stagedIds }),
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store"
+    }).catch(() => {});
+  }
+
+  function uploadFileToBridge(file, index, total) {
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${RELAY_ROOT}/api/upload`);
+      xhr.responseType = "text";
+      xhr.timeout = Math.max(120_000, Math.min(600_000, 30_000 + Math.ceil(file.size / (512 * 1024)) * 1000));
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name || "upload.bin"));
+      xhr.setRequestHeader("X-File-Mime", file.type || "application/octet-stream");
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable || event.total <= 0) return;
+        const pct = Math.min(99, Math.round((event.loaded / event.total) * 100));
+        showFeedback(`正在传输文件 (${index + 1}/${total}) ${pct}%…`);
+      };
+      xhr.onload = () => {
+        try {
+          const parsed = JSON.parse(xhr.responseText);
+          if (typeof parsed?.ok === "boolean") {
+            resolve(parsed);
+            return;
+          }
+        } catch {}
+        resolve({ ok: false, code: "RELAY_RESPONSE_INVALID" });
+      };
+      xhr.onerror = () => resolve({ ok: false, code: "RELAY_UNAVAILABLE" });
+      xhr.ontimeout = () => resolve({ ok: false, code: "TIMEOUT" });
+      xhr.send(file);
+    });
+  }
+
   function updateButtons() {
     sendButton.disabled = sending || readingImages > 0;
     sendButton.textContent = sending ? "发送中…" : "发送";
-    element("add-image").disabled = images.length >= MAX_IMAGE_COUNT;
+    element("add-image").disabled = attachments.length >= MAX_ATTACHMENT_COUNT;
     const count = element("image-count");
-    count.textContent = `${images.length} / ${MAX_IMAGE_COUNT}`;
-    count.dataset.empty = String(images.length === 0);
+    count.textContent = `${attachments.length} / ${MAX_ATTACHMENT_COUNT}`;
+    count.dataset.empty = String(attachments.length === 0);
   }
 
-  function renderImages() {
+  function renderAttachments() {
     const list = element("attachments");
     list.replaceChildren();
-    for (const attachment of images) {
+    for (const attachment of attachments) {
       const item = document.createElement("li");
-      item.className = "attachment";
-      const image = document.createElement("img");
-      image.src = attachment.url;
-      image.alt = attachment.name;
       const remove = document.createElement("button");
       remove.type = "button";
       remove.textContent = "×";
       remove.setAttribute("aria-label", `移除 ${attachment.name}`);
       remove.addEventListener("click", () => {
-        images.splice(images.indexOf(attachment), 1);
-        renderImages();
+        const index = attachments.indexOf(attachment);
+        if (index !== -1) attachments.splice(index, 1);
+        if (attachment.stagedId) cancelStagedIds([attachment.stagedId]);
+        renderAttachments();
         element("add-image").focus();
       });
-      item.append(image, remove);
+      if (attachment.kind === "image") {
+        item.className = "attachment";
+        const image = document.createElement("img");
+        image.src = attachment.url;
+        image.alt = attachment.name;
+        item.append(image, remove);
+      } else {
+        item.className = "attachment-file";
+        const label = document.createElement("span");
+        label.className = "file-name";
+        label.textContent = attachment.name;
+        label.title = attachment.name;
+        const size = document.createElement("span");
+        size.className = "file-size";
+        size.textContent = formatBytes(attachment.size);
+        item.append(label, size, remove);
+      }
       list.append(item);
     }
-    list.hidden = images.length === 0;
+    list.hidden = attachments.length === 0;
     updateButtons();
   }
 
@@ -206,41 +270,58 @@
           return;
         }
         const name = file.name.slice(0, 255).replace(/[\uD800-\uDBFF]$/u, "").trim() || "image";
-        resolve({ name, mimeType: file.type, url, encodedOffset: separator + 8 });
+        resolve({ kind: "image", name, mimeType: file.type, size: file.size, url, encodedOffset: separator + 8 });
       };
       reader.readAsDataURL(file);
     });
   }
 
-  function addImages(files) {
+  function addAttachments(files) {
     readingImages += 1;
     updateButtons();
     imageAdditions = imageAdditions.then(async () => {
       let notice = "";
       for (const file of files) {
-        if (images.length >= MAX_IMAGE_COUNT) {
-          notice = "最多可添加 4 张图片。";
+        if (attachments.length >= MAX_ATTACHMENT_COUNT) {
+          notice = "最多可添加 4 个附件。";
           break;
         }
-        if (!imageTypes.includes(file.type) || file.size === 0) {
-          notice = "请选择支持的图片格式，例如 PNG、JPEG 或 WebP。";
+        if (file.size === 0) {
+          notice = "不能发送空文件（0 字节）。";
           continue;
         }
-        const attachedBytes = images.reduce((sum, image) => sum + image.url.length - image.encodedOffset, 0);
-        if (attachedBytes + 4 * Math.ceil(file.size / 3) > MAX_PAYLOAD_BYTES) {
-          notice = describeError({ code: "PAYLOAD_TOO_LARGE" });
+        if (file.size > MAX_FILE_BYTES) {
+          notice = describeError({ code: "FILE_TOO_LARGE" });
           continue;
         }
-        try {
-          images.push(await readImage(file));
-        } catch {
-          notice = "部分图片无法读取。";
+        const inlineImageBytes = attachments
+          .filter((item) => item.kind === "image")
+          .reduce((sum, image) => sum + image.url.length - image.encodedOffset, 0);
+        const asInlineImage = imageTypes.includes(file.type) &&
+          file.size <= MAX_INLINE_IMAGE_BYTES &&
+          inlineImageBytes + 4 * Math.ceil(file.size / 3) <= MAX_PAYLOAD_BYTES;
+        if (asInlineImage) {
+          try {
+            attachments.push(await readImage(file));
+          } catch {
+            notice = "部分图片无法读取。";
+          }
+        } else {
+          const name = (file.name || "upload.bin").slice(0, 180).replace(/[\uD800-\uDBFF]$/u, "").trim() || "upload.bin";
+          attachments.push({
+            kind: "file",
+            name,
+            mimeType: file.type || "application/octet-stream",
+            size: file.size,
+            file,
+            stagedId: null
+          });
         }
       }
       if (notice) showFeedback(notice, true);
     }).finally(() => {
       readingImages -= 1;
-      renderImages();
+      renderAttachments();
     });
   }
 
@@ -313,8 +394,8 @@
   async function send() {
     if (sending || composing || readingImages > 0) return;
     const text = message.value;
-    if (!text.trim() && images.length === 0) {
-      showFeedback("请先输入消息或添加图片。", true);
+    if (!text.trim() && attachments.length === 0) {
+      showFeedback("请先输入消息或添加图片/文件。", true);
       return;
     }
 
@@ -328,36 +409,65 @@
       return;
     }
 
-    const submittedImages = [...images];
+    const submittedAttachments = [...attachments];
+    const submittedImages = submittedAttachments.filter((item) => item.kind === "image");
+    const submittedFiles = submittedAttachments.filter((item) => item.kind === "file");
     const submittedRevision = draftRevision;
-    const payload = {
-      requestId: `req-${crypto.randomUUID()}`,
-      text,
-      images: submittedImages.map(({ name, mimeType, url: data, encodedOffset }) => ({
-        name, mimeType, dataBase64: data.slice(encodedOffset)
-      })),
-      alignSession,
-      queueIfBusy: true,
-      timeoutMs: 60000
-    };
-    if (preserveExistingAttachments) payload.preserveExistingAttachments = true;
-    if (alignSession) payload.conversationUrl = url;
     sending = true;
     updateButtons();
-    showFeedback("正在等待手机发送…");
 
     try {
+      const stagedIds = [];
+      let totalFileBytes = 0;
+      for (let i = 0; i < submittedFiles.length; i += 1) {
+        const entry = submittedFiles[i];
+        totalFileBytes += entry.size;
+        if (entry.stagedId) {
+          stagedIds.push(entry.stagedId);
+          continue;
+        }
+        showFeedback(`正在传输文件 (${i + 1}/${submittedFiles.length}) 0%…`);
+        const uploaded = await uploadFileToBridge(entry.file, i, submittedFiles.length);
+        if (!uploaded.ok || !uploaded.stagedId) {
+          showFeedback(describeError(uploaded), true);
+          return;
+        }
+        entry.stagedId = uploaded.stagedId;
+        stagedIds.push(uploaded.stagedId);
+      }
+
+      const timeoutMs = stagedIds.length > 0
+        ? Math.min(600_000, Math.max(180_000, 90_000 + Math.ceil(totalFileBytes / (1024 * 1024)) * 2_000))
+        : 60_000;
+      const payload = {
+        requestId: `req-${crypto.randomUUID()}`,
+        text,
+        images: submittedImages.map(({ name, mimeType, url: data, encodedOffset }) => ({
+          name, mimeType, dataBase64: data.slice(encodedOffset)
+        })),
+        alignSession,
+        queueIfBusy: true,
+        timeoutMs
+      };
+      if (stagedIds.length > 0) payload.stagedFiles = stagedIds;
+      if (preserveExistingAttachments) payload.preserveExistingAttachments = true;
+      if (alignSession) payload.conversationUrl = url;
+      showFeedback(stagedIds.length > 0 ? "正在等待手机附加文件并发送…" : "正在等待手机发送…");
+
       const result = await call("send", payload);
       if (!result.ok) {
+        if (result.code === "FILE_ATTACH_FAILED") {
+          for (const entry of submittedFiles) entry.stagedId = null;
+        }
         showFeedback(describeError(result), true);
         return;
       }
       if (draftRevision === submittedRevision && message.value === text) message.value = "";
-      for (const attachment of submittedImages) {
-        const index = images.indexOf(attachment);
-        if (index !== -1) images.splice(index, 1);
+      for (const attachment of submittedAttachments) {
+        const index = attachments.indexOf(attachment);
+        if (index !== -1) attachments.splice(index, 1);
       }
-      renderImages();
+      renderAttachments();
       if (preserveExistingAttachments) {
         phoneExistingAttachments = 0;
         mergePhoneAttachments = false;
@@ -368,7 +478,7 @@
       }
       showFeedback(preserveExistingAttachments ? "已与手机所选图片合并发送。" : "已发送到手机。");
       if (preferences.autoRefresh && pageHref === submittedPage && draftRevision === submittedRevision &&
-          message.value === "" && images.length === 0 && readingImages === 0 && settings.hidden) {
+          message.value === "" && attachments.length === 0 && readingImages === 0 && settings.hidden) {
         requestRefresh();
       }
     } finally {
@@ -447,17 +557,41 @@
   });
   message.addEventListener("paste", (event) => {
     const items = Array.from(event.clipboardData?.items ?? []);
-    const pasted = items.filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    const pasted = items.filter((item) => item.kind === "file")
       .map((item) => item.getAsFile()).filter(Boolean);
     if (pasted.length === 0) return;
     if (!items.some((item) => item.kind === "string" && item.type === "text/plain")) event.preventDefault();
-    addImages(pasted);
+    addAttachments(pasted);
+  });
+  let dragDepth = 0;
+  dialog.addEventListener("dragenter", (event) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepth += 1;
+    dialog.classList.add("drag-over");
+  });
+  dialog.addEventListener("dragover", (event) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  });
+  dialog.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dialog.classList.remove("drag-over");
+  });
+  dialog.addEventListener("drop", (event) => {
+    dragDepth = 0;
+    dialog.classList.remove("drag-over");
+    const dropped = Array.from(event.dataTransfer?.files ?? []);
+    if (dropped.length === 0) return;
+    event.preventDefault();
+    addAttachments(dropped);
   });
   element("add-image").addEventListener("click", () => picker.click());
   picker.addEventListener("change", () => {
     const selected = Array.from(picker.files);
     picker.value = "";
-    if (selected.length > 0) addImages(selected);
+    if (selected.length > 0) addAttachments(selected);
   });
   sendButton.addEventListener("click", () => void send());
   element("new-chat").addEventListener("click", () =>
@@ -465,7 +599,7 @@
   element("stop").addEventListener("click", () =>
     void runAction("stop", "stop", (result) => result.stopped ? "已停止手机上的生成。" : "手机当前没有可停止的生成。"));
   element("refresh").addEventListener("click", () => {
-    if (message.value || images.length || readingImages || sending) {
+    if (message.value || attachments.length || readingImages || sending) {
       element("refresh-check").hidden = false;
       element("refresh-cancel").focus();
       reportSize();

@@ -115,4 +115,41 @@ class ChatGptUiSelectorsTest {
         assertTrue(ChatGptUiSelectors.isPicker("com.google.android.documentsui"))
         assertFalse(ChatGptUiSelectors.isPicker("other.gallery"))
     }
+
+    @Test
+    fun selectsFilesPopupNamedFileConfirmButtonAndChipWithoutRemoveIcon() {
+        val popupNodes = listOf(
+            UiNode(),
+            UiNode(parent = 0, className = "android.view.View", clickable = true),
+            UiNode(parent = 1, className = "android.widget.TextView", text = "照片"),
+            UiNode(parent = 0, className = "android.view.View", clickable = true),
+            UiNode(parent = 3, className = "android.widget.TextView", text = "文件"),
+            UiNode(window = 1, className = "android.widget.EditText", editable = true),
+        )
+        assertEquals(3, ChatGptUiSelectors.files(popupNodes, popupOnly = true))
+
+        val docs = "com.google.android.documentsui"
+        val pickerNodes = listOf(
+            UiNode(text = "算法导论.pdf", packageName = docs, verticalBounds = 600..680),
+            UiNode(text = "算法导论.pdf", packageName = docs, verticalBounds = 200..280),
+            UiNode(text = "添加 (1)", packageName = docs, clickable = true),
+        )
+        assertEquals(1, ChatGptUiSelectors.namedFile(pickerNodes, "算法导论.pdf", docs))
+        assertEquals(2, ChatGptUiSelectors.confirmFile(pickerNodes, docs))
+
+        val ellipsizedPicker = listOf(
+            UiNode(text = "深入理解计算机系统（原书第…", packageName = docs, verticalBounds = 220..280),
+            UiNode(text = "添加", packageName = docs, clickable = true),
+        )
+        assertEquals(0, ChatGptUiSelectors.namedFile(ellipsizedPicker, "深入理解计算机系统（原书第3版）.pdf", docs))
+        assertEquals(1, ChatGptUiSelectors.confirmFile(ellipsizedPicker, docs))
+
+        val composerWithFileChip = listOf(
+            UiNode(className = "android.widget.EditText", editable = true),
+            UiNode(text = "深入理解计算机系统（原书…"),
+        )
+        assertTrue(ChatGptUiSelectors.attachedFilePresent(composerWithFileChip, "深入理解计算机系统（原书第3版）.pdf"))
+        assertFalse(ChatGptUiSelectors.attachedFilePresent(composerWithFileChip, "other.pdf"))
+        assertTrue(ChatGptUiSelectors.isFilePicker("com.android.fileexplorer"))
+    }
 }

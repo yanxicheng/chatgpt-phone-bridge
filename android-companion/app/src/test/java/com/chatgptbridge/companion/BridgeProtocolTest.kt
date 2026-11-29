@@ -63,6 +63,34 @@ class BridgeProtocolTest {
     }
 
     @Test
+    fun acceptsStagedFilesAloneOrCombinedWithImagesUpToFourTotal() {
+        val fileOnly = SendRequest.parse("""{"requestId":"file-1","stagedFiles":["id-a"]}""".toByteArray())
+        assertEquals(listOf("id-a"), fileOnly.stagedFiles)
+        assertEquals(180_000L, fileOnly.timeoutMs)
+        assertEquals("", fileOnly.text)
+
+        val mixed = SendRequest.parse(
+            """{"requestId":"mix-1","text":"请总结","images":[{"name":"1.png","mimeType":"image/png","dataBase64":"AQID"}],"stagedFiles":["id-a","id-b","id-c"]}""".toByteArray(),
+        )
+        assertEquals(1, mixed.images.size)
+        assertEquals(3, mixed.stagedFiles.size)
+
+        assertFailure(
+            FailureCode.INVALID_REQUEST,
+            """{"requestId":"too-many","images":[{"name":"1.png","mimeType":"image/png","dataBase64":"AQID"}],"stagedFiles":["a","b","c","d"]}""".toByteArray(),
+        )
+        assertFailure(
+            FailureCode.INVALID_REQUEST,
+            """{"requestId":"dup","stagedFiles":["a","a"]}""".toByteArray(),
+        )
+        assertEquals("深入理解计算机系统.pdf", TempFileStore.sanitizeDisplayName("../深入理解计算机系统.pdf"))
+        assertEquals("application/octet-stream", TempFileStore.sanitizeMimeType("bad mime; charset=utf-8"))
+        assertEquals(45L, TempFileStore.computeReleaseDelaySeconds(5L * 1024 * 1024))
+        assertEquals(750L, TempFileStore.computeReleaseDelaySeconds(250L * 1024 * 1024))
+        assertEquals(900L, TempFileStore.computeReleaseDelaySeconds(500L * 1024 * 1024))
+    }
+
+    @Test
     fun rejectsInvalidUtf8AndPayloads() {
         assertFailure(FailureCode.INVALID_REQUEST, byteArrayOf(0xff.toByte()))
         for (invalid in listOf(

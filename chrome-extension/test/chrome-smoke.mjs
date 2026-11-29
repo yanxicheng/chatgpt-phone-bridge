@@ -18,7 +18,18 @@ const server = createServer(async (request, response) => {
   if (url.origin !== 'http://127.0.0.1:19765') return response.writeHead(403).end();
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
-  const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : undefined;
+  const rawBuffer = Buffer.concat(chunks);
+  if (url.pathname === '/api/upload' && request.method === 'POST') {
+    const fileName = decodeURIComponent(String(request.headers['x-file-name'] ?? ''));
+    requests.push({ path: url.pathname, method: request.method, fileName, mimeType: request.headers['x-file-mime'], rawBytes: rawBuffer });
+    response.setHeader('Access-Control-Allow-Origin', '*');
+    response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, X-File-Mime');
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ ok: true, stagedId: 'smoke-staged-1', displayName: fileName, sizeBytes: rawBuffer.length }));
+    return;
+  }
+  const body = rawBuffer.length ? JSON.parse(rawBuffer) : undefined;
   requests.push({ path: url.pathname, method: request.method, body });
   let payload = { ok: true };
   if (url.pathname === '/api/status') payload = { ok: true, transport: 'wifi', queueLength: 3, paired: true };
@@ -37,7 +48,7 @@ const server = createServer(async (request, response) => {
   if (url.pathname === '/api/action/stop') payload.stopped = true;
   response.setHeader('Access-Control-Allow-Origin', '*');
   response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, X-File-Mime');
   response.setHeader('Content-Type', 'application/json');
   response.end(JSON.stringify(payload));
 });
@@ -341,6 +352,22 @@ try {
   await waitFor(async () => (await frameBox()).width === 300, 'persisted compact panel width');
   await click('toggle-full');
   await waitFor(async () => (await frameBox()).width === 380, 'restored full panel width');
+
+  await onNode('file-picker', function () {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new TextEncoder().encode('%PDF-1.7-test-ebook')], '算法导论.pdf', { type: 'application/pdf' }));
+    this.files = dt.files;
+    this.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  });
+  await waitFor(async () => (await text('image-count')) === '1 / 4', 'staged PDF attached in panel');
+  await value('message', '请总结这本书');
+  await click('send');
+  await waitFor(() => sends().at(-1)?.body?.stagedFiles?.[0] === 'smoke-staged-1', 'streamed PDF upload + stagedFiles send');
+  const uploaded = requests.find((item) => item.path === '/api/upload');
+  assert.equal(uploaded?.fileName, '算法导论.pdf');
+  assert.equal(uploaded?.mimeType, 'application/pdf');
+  assert.equal(uploaded?.rawBytes?.toString('utf8'), '%PDF-1.7-test-ebook');
 
   const { targetId: popupTarget } = await cdp('Target.createTarget', { url: `chrome-extension://${extensionId}/popup.html` });
   const { sessionId: popupSession } = await cdp('Target.attachToTarget', { targetId: popupTarget, flatten: true });

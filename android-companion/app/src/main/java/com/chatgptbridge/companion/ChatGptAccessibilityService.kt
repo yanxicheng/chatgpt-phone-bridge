@@ -148,7 +148,7 @@ internal class WindowSnapshot(val packageName: String, private val nodes: List<N
 
     fun clickPickerRow(index: Int): Boolean {
         var current = index
-        repeat(4) {
+        repeat(6) {
             if (current < 0) return false
             val node = nodes[current]
             if (node.data.clickable && node.data.enabled) return click(current)

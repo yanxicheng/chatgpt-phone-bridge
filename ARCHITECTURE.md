@@ -169,6 +169,18 @@ Manifest V3 的 Service Worker 存在约 30 秒的空闲/请求存活上限，�
   - 无论发送成功还是失败，`finally` 均调用 `release()`：延迟 **25 秒**删除（给 ChatGPT App 充足时间读取上传），若删失败再间隔 5 秒重试一次。
   - 服务启动时执行 `sweep()`，仅按 `OWNER_PACKAGE_NAME = 本包名` + `cgb_<uuid>.<ext>` 正则清扫历史残留，绝不触碰用户的其他图片。
 
+### 5. 512 MiB 大文件零缓冲流式传输与文件选择器适配（`TempFileStore.kt` + `EmbeddedHttpServer.kt` + `client.js`）
+
+- **为什么大文件不走 Base64 JSON？** 200–500 MB 的电子书/PDF 若编成 Base64 塞进 JSON，在浏览器、Node 中继与 Android JVM 堆中会放大到 1 GB+ 直接 OOM 崩溃。
+- **三段流式管道**：
+  1. `panel.js` 通过 `XMLHttpRequest` 将原始 `File` 句柄直接 `POST` 到本机 `http://127.0.0.1:19765/api/upload`（`Content-Type: application/octet-stream` + `X-File-Name` / `X-File-Mime`），浏览器边读磁盘边发送并回调 `xhr.upload.onprogress` 展示实时百分比。
+  2. `pc-bridge` 的 `client.streamUpload()` 先以 `GET /api/health` 确认当前活跃手机目标，再用 `incomingRequest.pipe(req)` 以纯流方式直连手机 `POST /api/stage-file`（Node 内存占用仅几十 KB）。
+  3. 手机 `EmbeddedHttpServer` 鉴权通过后不走 `readBody()`，而是直接通过 64 KiB 缓冲循环将 socket 流写入 `MediaStore.Downloads`（`Download/ChatGPTBridgeTemp/<原文件名>`，`IS_PENDING = 1 -> 0`），再回查系统分配的真实 `DISPLAY_NAME` 并返回 `stagedId`；后续 `POST /api/send` 只带极小的 `stagedFiles: [stagedId]` JSON。
+- **文件选择器与无 `×` 文件卡片确认**：
+  - `BridgePhoneApi.attachFiles()` 走 `附件 → 文件 → 系统 DocumentsUI「最近」/ 小米文件管理`，按真实文件名（含长中文名省略号前缀回退、同名取最上方最新条目）点选并自动点击「添加 / 选择 / 确定」。
+  - 官方 ChatGPT 附加上文件后卡片**没有 `×` 移除按钮**（点击卡片本身即取消），因此通过 `ChatGptUiSelectors.attachedFilePresent()` 匹配文件名/前缀确认已挂载，并放宽发送超时（按文件大小动态扩展至最高 10 分钟）等待 ChatGPT 上传完成、启用「发送」按钮后再点击发送。
+  - 大文件清理由 `TempFileStore.release()` 按体积动态延迟（`<= 10 MB` 延迟 45 秒；大文件按 `3s/MB` 延迟、上限 15 分钟），未发送的孤儿文件 15 分钟后自动回收，服务启动时 `sweep()` 仅清理本包名在 `Download/ChatGPTBridgeTemp/` 的残留。
+
 ---
 
 ## 五、二次开发与维护速查

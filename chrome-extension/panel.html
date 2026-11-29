@@ -105,6 +105,32 @@ textarea::placeholder { color: var(--subtle); }
   border-radius: 50%;
   font: 17px/1 system-ui, sans-serif;
 }
+.attachment-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--control);
+  font-size: 12px;
+}
+.attachment-file .file-name {
+  max-width: 155px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachment-file .file-size { color: var(--subtle); white-space: nowrap; }
+.attachment-file button {
+  min-height: 22px;
+  min-width: 22px;
+  padding: 0;
+  border-radius: 50%;
+  font: 15px/1 system-ui, sans-serif;
+}
+.panel.drag-over { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary), 0 5px 24px #0003; }
 .feedback { margin: 0; overflow-wrap: anywhere; }
 .phone-attachments {
   padding: 6px 9px;
@@ -181,11 +207,11 @@ textarea::placeholder { color: var(--subtle); }
       <label class="merge-toggle"><input id="merge-phone-attachments" type="checkbox"> 合并发送</label>
     </div>
     <label class="sr" for="message">发给手机 ChatGPT 的消息</label>
-    <textarea id="message" placeholder="输入消息，也可粘贴图片"></textarea>
-    <ul class="attachments" id="attachments" aria-label="已附加图片" hidden></ul>
+    <textarea id="message" placeholder="输入消息，也可粘贴或拖入图片/文件"></textarea>
+    <ul class="attachments" id="attachments" aria-label="已附加文件" hidden></ul>
     <input id="file-picker" type="file" multiple hidden>
     <div class="row">
-      <button id="add-image" type="button">添加图片</button>
+      <button id="add-image" type="button">添加附件</button>
       <span class="muted" id="image-count" data-empty="true">0 / 4</span>
       <button id="toggle-full" class="compact-only" type="button" aria-label="切换到完整模式" title="未连接 · 切回完整模式">
         <span class="status-dot" id="compact-dot" aria-hidden="true"></span>完整

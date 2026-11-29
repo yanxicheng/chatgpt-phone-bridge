@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { createPhoneClient, maxBodyBytes } from './client.js';
+import { createPhoneClient, maxBodyBytes, maxUploadBytes } from './client.js';
 import { createQueue } from './queue.js';
 
 const localAuthority = /^(?:127\.0\.0\.1|localhost)(?::([1-9]\d{0,4}))?$/;
@@ -81,6 +81,7 @@ function sendPayload(body, settings) {
   const {
     text,
     images = [],
+    stagedFiles = [],
     requestId,
     timeoutMs,
     alignSession,
@@ -89,11 +90,22 @@ function sendPayload(body, settings) {
     conversationUrl,
   } = body;
   if (text !== undefined && typeof text !== 'string') throw new TypeError('text must be a string.');
-  if (!Array.isArray(images) || images.length > 4 || images.some(image =>
+  if (!Array.isArray(images) || images.some(image =>
     !image || !['name', 'mimeType', 'dataBase64'].every(field => typeof image[field] === 'string' && image[field]))) {
-    throw new TypeError('Provide at most four images with a name, MIME type and base64 data.');
+    throw new TypeError('Provide valid images with a name, MIME type and base64 data.');
   }
-  if (!text?.trim() && images.length === 0) throw new TypeError('Provide text or at least one image.');
+  if (!Array.isArray(stagedFiles) || stagedFiles.some(id => typeof id !== 'string' || !id.trim() || id.length > 128)) {
+    throw new TypeError('stagedFiles must be an array of non-empty staged file IDs.');
+  }
+  if (new Set(stagedFiles).size !== stagedFiles.length) {
+    throw new TypeError('stagedFiles must not contain duplicates.');
+  }
+  if (images.length + stagedFiles.length > 4) {
+    throw new TypeError('Provide at most four attachments in total.');
+  }
+  if (!text?.trim() && images.length === 0 && stagedFiles.length === 0) {
+    throw new TypeError('Provide text or at least one image or file.');
+  }
   if (requestId !== undefined && (typeof requestId !== 'string' || !requestId.trim())) {
     throw new TypeError('requestId must be a non-empty string.');
   }
@@ -129,7 +141,7 @@ export function createBridgeServer({ config, discovery, adb, gateway = null, now
     if (origin !== undefined) response.setHeader('Access-Control-Allow-Origin', origin);
     if (request.method === 'OPTIONS') {
       response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-File-Name, X-File-Mime');
       if (origin && request.headers['access-control-request-private-network'] === 'true') {
         response.setHeader('Access-Control-Allow-Private-Network', 'true');
       }
@@ -150,6 +162,38 @@ export function createBridgeServer({ config, discovery, adb, gateway = null, now
       }
       if (method === 'POST' && path === '/api/config') {
         writeJson(response, 200, config.update(await readJson(request, response, false)));
+        return;
+      }
+      if (method === 'POST' && path === '/api/upload') {
+        if (request.headers['transfer-encoding'] !== undefined) {
+          throw new TypeError('Upload requires an explicit Content-Length header.');
+        }
+        const lengthHeader = request.headers['content-length'];
+        if (!lengthHeader || !/^[1-9]\d{0,9}$/.test(lengthHeader)) {
+          throw new TypeError('Upload requires a positive Content-Length.');
+        }
+        const contentLength = Number(lengthHeader);
+        if (contentLength > maxUploadBytes) {
+          response.setHeader('Connection', 'close');
+          writeJson(response, 413, { ok: false, code: 'FILE_TOO_LARGE', message: 'File exceeds 512 MiB limit.' });
+          return;
+        }
+        const rawName = String(request.headers['x-file-name'] ?? '');
+        let fileName = rawName;
+        try { fileName = decodeURIComponent(rawName); } catch {}
+        fileName = fileName.trim().slice(0, 180) || 'upload.bin';
+        const mimeType = String(request.headers['x-file-mime'] ?? 'application/octet-stream').trim().slice(0, 128) || 'application/octet-stream';
+        const result = await client.streamUpload(request, { fileName, mimeType, contentLength });
+        writeJson(response, result.statusCode, result.transport ? { ...result.body, transportUsed: result.transport } : result.body);
+        return;
+      }
+      if (method === 'POST' && path === '/api/stage-file/cancel') {
+        const input = await readJson(request, response, false);
+        if (!Array.isArray(input.stagedIds) || input.stagedIds.some(id => typeof id !== 'string' || !id.trim() || id.length > 128)) {
+          throw new TypeError('stagedIds must be an array of non-empty strings.');
+        }
+        const result = await client.forward(method, path, { stagedIds: input.stagedIds });
+        writeJson(response, result.statusCode, result.body);
         return;
       }
       if (method === 'POST' && path === '/api/send') {

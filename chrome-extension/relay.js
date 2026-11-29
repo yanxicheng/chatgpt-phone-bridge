@@ -17,10 +17,12 @@ export function isRelayCommand(type) {
 export async function relayRequest(type, body) {
   if (!isRelayCommand(type)) return { ok: false, code: "INVALID_REQUEST" };
   const [method, path] = ROUTES[type];
-  const queued = type === "send" || type === "newChat";
+  const timeoutMs = type === "send"
+    ? Math.min(660_000, Math.max(120_000, (body?.timeoutMs ?? 60_000) + 15_000))
+    : type === "newChat" ? 120_000 : 12_000;
   const options = {
     method,
-    signal: AbortSignal.timeout(queued ? 120_000 : 12_000),
+    signal: AbortSignal.timeout(timeoutMs),
     credentials: "omit",
     redirect: "error",
     cache: "no-store"

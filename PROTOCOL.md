@@ -57,6 +57,8 @@ The PC Bridge extracts the phone's IPv4 address from the UDP packet's `rinfo.add
 | `CHATGPT_BUSY` | 409 | ChatGPT is currently generating and `queueIfBusy` was false or timed out |
 | `UI_NODE_NOT_FOUND` | 500 | Expected ChatGPT UI element could not be located (capture `/api/probe/ui` to calibrate) |
 | `IMAGE_ATTACH_FAILED` | 500 | Failed to attach one or more images into ChatGPT |
+| `FILE_ATTACH_FAILED` | 500 | Failed to attach one or more staged files into ChatGPT |
+| `FILE_TOO_LARGE` | 413 | Staged file upload exceeded 512 MiB per-file limit |
 | `TIMEOUT` | 504 | Operation exceeded timeout |
 
 ---
@@ -88,12 +90,30 @@ The PC Bridge extracts the phone's IPv4 address from the UDP packet's `rinfo.add
   "chatgptBusy": false,
   "keepScreenOn": false,
   "pendingTempImages": 0,
+  "pendingTempFiles": 0,
   "existingAttachments": 0
 }
 ```
 
+### `POST /api/stage-file` (Auth required, raw binary stream)
+Streams an arbitrary file (up to **512 MiB** per file) directly into phone `Download/ChatGPTBridgeTemp/` via `MediaStore.Downloads` without Base64 or full-file RAM buffering.
+- Required headers: `Authorization: Bearer <token>`, `Content-Type: application/octet-stream`, `Content-Length: <bytes>`, `X-File-Name: <encodeURIComponent(filename)>`, `X-File-Mime: <mime-type>`.
+- Response (`200`):
+  ```json
+  {
+    "ok": true,
+    "stagedId": "uuid",
+    "displayName": "算法导论.pdf",
+    "mimeType": "application/pdf",
+    "sizeBytes": 234567890
+  }
+  ```
+
+### `POST /api/stage-file/cancel` (Auth required)
+Deletes one or more unused staged files immediately: `{ "stagedIds": ["uuid"] }` -> `{ "ok": true }`.
+
 ### `POST /api/send` (Auth required)
-Max body size: 25 MiB (supports up to 4 pasted screenshots/images).
+Max JSON body size: 25 MiB (supports up to 4 total attachments combining inline `images` and streamed `stagedFiles`).
 ```json
 {
   "requestId": "req-uuid",
@@ -105,11 +125,12 @@ Max body size: 25 MiB (supports up to 4 pasted screenshots/images).
       "dataBase64": "iVBORw0KGgo..."
     }
   ],
+  "stagedFiles": ["uuid"],
   "conversationUrl": "https://chatgpt.com/c/673a...",
   "alignSession": true,
   "preserveExistingAttachments": false,
   "queueIfBusy": true,
-  "timeoutMs": 60000
+  "timeoutMs": 180000
 }
 ```
 Response (`200`):
@@ -119,6 +140,7 @@ Response (`200`):
   "requestId": "req-uuid",
   "aligned": true,
   "imageCount": 1,
+  "fileCount": 1,
   "existingImageCount": 0,
   "elapsedMs": 640
 }
@@ -182,6 +204,12 @@ Returns persisted preferences (never exposes full raw token; returns `hasToken: 
 
 ### `POST /api/config`
 Accepts any subset of `{ token, manualPhoneHost, preferTransport, sendShortcut, autoRefresh, alignSessionDefault }`, persists to `pc-bridge/data/config.json`, and returns updated sanitized config.
+
+### `POST /api/upload`
+Streams a raw binary file (`1 B..512 MiB`, headers `Content-Length`, `X-File-Name`, `X-File-Mime`) directly pipe-to-pipe to the active reachable phone target's `POST /api/stage-file` with zero in-memory buffering, returning `{ ok, stagedId, displayName, mimeType, sizeBytes, transportUsed }`.
+
+### `POST /api/stage-file/cancel`
+Forwards `{ stagedIds }` to phone `POST /api/stage-file/cancel` to delete unsubmitted staged files immediately.
 
 ### `POST /api/send`
 - Enqueues the send job into an in-memory **FIFO serial queue** so concurrent sends never collide in ChatGPT's input box.

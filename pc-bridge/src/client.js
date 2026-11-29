@@ -5,6 +5,7 @@ import { manualTarget } from './config.js';
 const connectionTimeoutMs = 2000;
 const failedTargetCooldownMs = 30_000;
 export const maxBodyBytes = 25 * 1024 * 1024;
+export const maxUploadBytes = 512 * 1024 * 1024;
 const protectedErrors = {
   400: 'INVALID_REQUEST',
   401: 'UNAUTHORIZED',
@@ -149,7 +150,7 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
     if (payload !== undefined && Buffer.byteLength(payload) > maxBodyBytes) {
       throw new TypeError('JSON body with send defaults exceeds 25 MiB.');
     }
-    const timeoutMs = path === '/api/send' ? (body?.timeoutMs ?? 60_000) + 5000
+    const timeoutMs = path === '/api/send' ? (body?.timeoutMs ?? 60_000) + 10_000
       : path === '/api/action/new-chat' || path === '/api/action/stop' ? 20_000 : 4500;
 
     async function tryTarget(transport, target) {
@@ -209,8 +210,129 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
     };
   }
 
+  async function resolveTarget(settings = config.get(), discovered = discovery.getLatest()) {
+    const probe = await forward('GET', '/api/health', undefined, settings, discovered);
+    return probe.transport && probe.target ? { transport: probe.transport, target: probe.target } : null;
+  }
+
+  async function streamUpload(incomingRequest, { fileName, mimeType, contentLength }, settings = config.get(), discovered = discovery.getLatest()) {
+    const resolved = await resolveTarget(settings, discovered);
+    if (!resolved) {
+      incomingRequest.resume();
+      return {
+        statusCode: 503,
+        body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'The phone is unreachable.' },
+        transport: null,
+        target: null,
+      };
+    }
+
+    const { transport, target } = resolved;
+    const url = new URL('/api/stage-file', target);
+    const headers = {
+      Accept: 'application/json',
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(contentLength),
+      'X-File-Name': encodeURIComponent(fileName),
+      'X-File-Mime': mimeType,
+    };
+    if (settings.token) headers.Authorization = `Bearer ${settings.token}`;
+    const timeoutMs = Math.max(120_000, Math.min(600_000, 30_000 + Math.ceil(contentLength / (512 * 1024)) * 1000));
+
+    return new Promise(resolve => {
+      let settled = false;
+      let timer;
+      const done = result => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+
+      const req = request(url, { method: 'POST', headers, agent: false }, response => {
+        const statusCode = response.statusCode ?? 503;
+        const chunks = [];
+        let size = 0;
+        response.on('error', () => done({
+          statusCode: 503,
+          body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Phone disconnected during file upload.' },
+          transport,
+          target,
+        }));
+        response.on('data', chunk => {
+          size += chunk.length;
+          if (size > 64 * 1024) {
+            response.destroy();
+            done({ ...invalidResponse(statusCode), transport, target });
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on('end', () => {
+          try {
+            const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+            if (body && typeof body === 'object' && typeof body.ok === 'boolean') {
+              done({ statusCode, body, transport, target });
+              return;
+            }
+          } catch {
+            // Non-JSON response.
+          }
+          done({ ...invalidResponse(statusCode), transport, target });
+        });
+      });
+
+      const resetDeadline = ms => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          incomingRequest.unpipe(req);
+          req.destroy();
+          done({
+            statusCode: 504,
+            body: { ok: false, code: 'TIMEOUT', message: 'File upload to phone timed out.' },
+            transport,
+            target,
+          });
+        }, ms);
+      };
+
+      req.on('error', () => {
+        incomingRequest.unpipe(req);
+        done({
+          statusCode: 503,
+          body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Phone disconnected during file upload.' },
+          transport,
+          target,
+        });
+      });
+      incomingRequest.on('aborted', () => req.destroy());
+      incomingRequest.on('error', () => req.destroy());
+
+      req.on('socket', socket => {
+        socket.once('connect', () => {
+          const ip = socket.remoteAddress;
+          const loopback = ip === '::1' || ip?.startsWith('127.') || ip?.startsWith('::ffff:127.');
+          if (loopback && socket.remotePort === ownPort()) {
+            req.destroy();
+            done({
+              statusCode: 503,
+              body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Refused loopback self-upload.' },
+              transport: null,
+              target: null,
+            });
+            return;
+          }
+          resetDeadline(timeoutMs);
+          incomingRequest.pipe(req);
+        });
+      });
+      resetDeadline(connectionTimeoutMs);
+    });
+  }
+
   return {
     forward,
+    streamUpload,
     async status() {
       const settings = config.get();
       const discoveredWifi = discovery.getLatest();

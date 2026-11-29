@@ -115,7 +115,7 @@ test('loopback accepts trusted extension and loopback origins, denies bad origin
     });
     assert.equal(preflight.status, 204);
     assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
-    assert.equal(preflight.headers.get('access-control-allow-headers'), 'Content-Type');
+    assert.equal(preflight.headers.get('access-control-allow-headers'), 'Content-Type, X-File-Name, X-File-Mime');
     assert.equal(preflight.headers.get('access-control-allow-private-network'), 'true');
   }
   for (const origin of ['https://localhost:19765', 'null', 'http://localhost:19765.example.com',
@@ -347,4 +347,69 @@ test('stale manual host cools down automatically and falls through to verified h
   assert.equal(second.body.transport, 'wifi');
   assert.equal(second.body.activeTarget, hotspotPhone.url);
   assert.equal(healthProbes, 1);
+});
+
+test('streaming /api/upload pipes raw bytes to phone /api/stage-file and /api/send forwards stagedFiles', async t => {
+  let receivedRaw = Buffer.alloc(0);
+  let receivedHeaders = null;
+  let canceledIds = null;
+  const sentPayloads = [];
+  const phoneUrl = await listen(t, createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const buf = Buffer.concat(chunks);
+    if (req.url === '/api/health') {
+      phoneJson(res, 200, { ok: true, service: 'chatgpt-phone-bridge', version: 1 });
+      return;
+    }
+    if (req.url === '/api/stage-file') {
+      receivedRaw = buf;
+      receivedHeaders = req.headers;
+      phoneJson(res, 200, { ok: true, stagedId: 'staged-book-1', displayName: decodeURIComponent(req.headers['x-file-name']), sizeBytes: buf.length });
+      return;
+    }
+    if (req.url === '/api/stage-file/cancel') {
+      canceledIds = JSON.parse(buf.toString('utf8')).stagedIds;
+      phoneJson(res, 200, { ok: true });
+      return;
+    }
+    if (req.url === '/api/send') {
+      const payload = JSON.parse(buf.toString('utf8'));
+      sentPayloads.push(payload);
+      phoneJson(res, 200, { ok: true, requestId: payload.requestId, fileCount: payload.stagedFiles?.length ?? 0 });
+      return;
+    }
+    phoneJson(res, 200, { ok: true });
+  }));
+
+  const bridge = await makeBridge(t, { token, manualPhoneHost: phoneUrl });
+  const samplePdf = Buffer.from('%PDF-1.7 深入理解计算机系统 binary-data-0123456789', 'utf8');
+  const uploadRes = await fetch(`${bridge.url}/api/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(samplePdf.length),
+      'X-File-Name': encodeURIComponent('深入理解计算机系统.pdf'),
+      'X-File-Mime': 'application/pdf',
+    },
+    body: samplePdf,
+  });
+  assert.equal(uploadRes.status, 200);
+  const uploaded = await uploadRes.json();
+  assert.equal(uploaded.ok, true);
+  assert.equal(uploaded.stagedId, 'staged-book-1');
+  assert.equal(uploaded.displayName, '深入理解计算机系统.pdf');
+  assert.equal(uploaded.transportUsed, 'manual');
+  assert.deepEqual(receivedRaw, samplePdf);
+  assert.equal(receivedHeaders.authorization, `Bearer ${token}`);
+  assert.equal(receivedHeaders['x-file-mime'], 'application/pdf');
+
+  const sent = await call(bridge, '/api/send', { text: '', stagedFiles: ['staged-book-1'], alignSession: false });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.body.fileCount, 1);
+  assert.deepEqual(sentPayloads[0].stagedFiles, ['staged-book-1']);
+
+  const canceled = await call(bridge, '/api/stage-file/cancel', { stagedIds: ['staged-book-1'] });
+  assert.equal(canceled.status, 200);
+  assert.deepEqual(canceledIds, ['staged-book-1']);
 });

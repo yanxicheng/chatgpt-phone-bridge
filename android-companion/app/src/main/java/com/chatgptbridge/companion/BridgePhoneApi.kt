@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.SystemClock
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import java.io.OutputStream
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -45,8 +46,35 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
             addProperty("chatgptBusy", snapshot?.let { ChatGptUiSelectors.stop(it.data) != null } ?: false)
             addProperty("keepScreenOn", state.keepScreenOn)
             addProperty("pendingTempImages", state.images.pendingCount)
+            addProperty("pendingTempFiles", state.files.pendingCount)
             addProperty("existingAttachments", snapshot?.let { ChatGptUiSelectors.attachmentPreviews(it.data) } ?: 0)
         }
+    }
+
+    override fun stageFile(
+        name: String,
+        mimeType: String,
+        contentLength: Long,
+        writer: (OutputStream) -> Unit,
+    ): JsonObject = record("暂存文件") {
+        val stored = try {
+            state.files.stageStream(name, mimeType, contentLength, writer)
+        } catch (failure: BridgeFailure) {
+            throw failure
+        } catch (_: Exception) {
+            throw BridgeFailure(FailureCode.FILE_ATTACH_FAILED)
+        }
+        success().apply {
+            addProperty("stagedId", stored.stagedId)
+            addProperty("displayName", stored.displayName)
+            addProperty("mimeType", stored.mimeType)
+            addProperty("sizeBytes", stored.sizeBytes)
+        }
+    }
+
+    override fun cancelStagedFiles(stagedIds: List<String>): JsonObject {
+        state.files.cancel(stagedIds)
+        return success()
     }
 
     override fun probe(): JsonObject = onMain(deadlineAfter(3_000)) {
@@ -81,7 +109,9 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                 existing
             }
 
-            val staged = mutableListOf<StoredImage>()
+            val stagedImages = mutableListOf<StoredImage>()
+            val stagedFiles = state.files.claim(request.stagedFiles)
+                ?: throw BridgeFailure(FailureCode.FILE_ATTACH_FAILED)
             try {
                 val stageStartMillis = System.currentTimeMillis()
                 for (upload in request.images) {
@@ -91,9 +121,14 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                     } catch (_: Exception) {
                         throw BridgeFailure(FailureCode.IMAGE_ATTACH_FAILED)
                     }
-                    staged.add(image)
+                    stagedImages.add(image)
                 }
-                if (staged.isNotEmpty()) attach(staged, existingAttachments, stageStartMillis, deadline, target)
+                if (stagedImages.isNotEmpty()) {
+                    attach(stagedImages, existingAttachments, stageStartMillis, deadline, target)
+                }
+                if (stagedFiles.isNotEmpty()) {
+                    attachFiles(stagedFiles, deadline, target)
+                }
                 val inputs = if (request.text.isNotEmpty()) {
                     waitFor(deadline, FailureCode.UI_NODE_NOT_FOUND) {
                         val snapshot = ready().snapshot() ?: return@waitFor null
@@ -107,14 +142,19 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                     request.text
                 } else ""
 
-                val expectedAttachments = existingAttachments + staged.size
+                val expectedImageAttachments = existingAttachments + stagedImages.size
                 waitFor(deadline, FailureCode.UI_NODE_NOT_FOUND) {
                     val snapshot = ready().snapshot() ?: return@waitFor null
                     requireAlignment(snapshot, target)
                     val composer = ChatGptUiSelectors.composer(snapshot.data) ?: return@waitFor null
                     if (ChatGptUiSelectors.stop(snapshot.data) != null) throw BridgeFailure(FailureCode.CHATGPT_BUSY)
                     if (snapshot.data[composer].text != inputs) return@waitFor null
-                    if (ChatGptUiSelectors.attachmentPreviews(snapshot.data) != expectedAttachments) {
+                    val currentPreviews = ChatGptUiSelectors.attachmentPreviews(snapshot.data)
+                    if (stagedFiles.isEmpty()) {
+                        if (currentPreviews != expectedImageAttachments) {
+                            throw BridgeFailure(FailureCode.IMAGE_ATTACH_FAILED)
+                        }
+                    } else if (currentPreviews < expectedImageAttachments) {
                         throw BridgeFailure(FailureCode.IMAGE_ATTACH_FAILED)
                     }
                     val sendButton = ChatGptUiSelectors.send(snapshot.data) ?: return@waitFor null
@@ -125,13 +165,15 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                 success().apply {
                     addProperty("requestId", request.requestId)
                     addProperty("aligned", target != null)
-                    addProperty("imageCount", expectedAttachments)
+                    addProperty("imageCount", expectedImageAttachments)
+                    addProperty("fileCount", stagedFiles.size)
                     addProperty("existingImageCount", existingAttachments)
                     addProperty("elapsedMs", now() - started)
                     completed[request.requestId] = this
                 }
             } finally {
-                state.images.release(staged)
+                state.images.release(stagedImages)
+                state.files.release(stagedFiles)
             }
         }
     }
@@ -267,6 +309,77 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
         }
     }
 
+    private fun attachFiles(files: List<StoredFile>, deadline: Long, target: ConversationLink?) {
+        for (file in files) {
+            val stepDeadline = minOf(deadline, deadlineAfter(25_000))
+            var opened = false
+            var picker: String? = null
+            var previewsBefore = 0
+            try {
+                waitFor(stepDeadline, FailureCode.FILE_ATTACH_FAILED) {
+                    val snapshot = ready().snapshot() ?: return@waitFor null
+                    requireAlignment(snapshot, target)
+                    previewsBefore = ChatGptUiSelectors.attachmentPreviews(snapshot.data)
+                    val trigger = ChatGptUiSelectors.attachment(snapshot.data) ?: return@waitFor null
+                    if (!snapshot.click(trigger)) throw BridgeFailure(FailureCode.FILE_ATTACH_FAILED)
+                    opened = true
+                    pickerProbeUntil = deadlineAfter(60_000)
+                    true
+                }
+                waitFor(stepDeadline, FailureCode.FILE_ATTACH_FAILED) {
+                    val snapshot = ready().snapshot() ?: return@waitFor null
+                    requireAlignment(snapshot, target)
+                    val filesItem = ChatGptUiSelectors.files(snapshot.data, popupOnly = true) ?: return@waitFor null
+                    if (!snapshot.click(filesItem)) throw BridgeFailure(FailureCode.FILE_ATTACH_FAILED)
+                    true
+                }
+                val activePicker = waitFor(stepDeadline, FailureCode.FILE_ATTACH_FAILED) {
+                    val snapshot = ready().snapshot(allowPicker = true) ?: return@waitFor null
+                    snapshot.packageName.takeIf(ChatGptUiSelectors::isFilePicker)?.also { picker = it }
+                }
+                selectNamedFile(file, activePicker, stepDeadline)
+
+                waitFor(minOf(deadline, deadlineAfter(15_000)), FailureCode.FILE_ATTACH_FAILED) {
+                    val snapshot = ready().snapshot() ?: return@waitFor null
+                    requireAlignment(snapshot, target)
+                    if (snapshot.packageName != CHATGPT_PACKAGE) return@waitFor null
+                    true.takeIf {
+                        ChatGptUiSelectors.attachedFilePresent(snapshot.data, file.displayName) ||
+                            ChatGptUiSelectors.attachmentPreviews(snapshot.data) > previewsBefore
+                    }
+                }
+                pickerProbeUntil = 0
+            } catch (failure: BridgeFailure) {
+                if (opened) dismissAttachmentUi(picker)
+                throw failure
+            }
+        }
+    }
+
+    private fun selectNamedFile(file: StoredFile, picker: String, deadline: Long) {
+        waitFor(minOf(deadline, deadlineAfter(10_000)), FailureCode.FILE_ATTACH_FAILED) {
+            val snapshot = ready().snapshot(allowPicker = true) ?: return@waitFor null
+            if (snapshot.packageName != picker) throw BridgeFailure(FailureCode.FILE_ATTACH_FAILED)
+            val row = ChatGptUiSelectors.namedFile(snapshot.data, file.displayName, picker) ?: return@waitFor null
+            if (!snapshot.clickPickerRow(row)) throw BridgeFailure(FailureCode.FILE_ATTACH_FAILED)
+            true
+        }
+        var lastConfirmAt = 0L
+        waitFor(deadline, FailureCode.FILE_ATTACH_FAILED) {
+            val snapshot = ready().snapshot(allowPicker = true) ?: return@waitFor null
+            if (snapshot.packageName == CHATGPT_PACKAGE) return@waitFor true
+            if (snapshot.packageName != picker) throw BridgeFailure(FailureCode.FILE_ATTACH_FAILED)
+            val current = now()
+            if (current - lastConfirmAt >= 600L) {
+                val confirm = ChatGptUiSelectors.confirmFile(snapshot.data, picker)
+                if (confirm != null && snapshot.click(confirm)) {
+                    lastConfirmAt = current
+                }
+            }
+            null
+        }
+    }
+
     private fun selectHyperOsPhotos(images: List<StoredImage>, stageStartMillis: Long, deadline: Long) {
         val stagedMillis = images.map(StoredImage::stagedAtMillis)
         waitFor(minOf(deadline, deadlineAfter(5_000)), FailureCode.IMAGE_ATTACH_FAILED) {
@@ -320,7 +433,8 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                 val inPicker = if (picker == null) ChatGptUiSelectors.isPicker(snapshot.packageName)
                     else snapshot.packageName == picker
                 val inPopup = snapshot.packageName == CHATGPT_PACKAGE &&
-                    ChatGptUiSelectors.photos(snapshot.data, popupOnly = true) != null
+                    (ChatGptUiSelectors.photos(snapshot.data, popupOnly = true) != null ||
+                        ChatGptUiSelectors.files(snapshot.data, popupOnly = true) != null)
                 if (inPicker || inPopup) service.back()
             }
         }
