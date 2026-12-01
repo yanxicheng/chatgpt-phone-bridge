@@ -1,9 +1,11 @@
 import { request } from 'node:http';
 import { usbTarget } from './adb.js';
 import { manualTarget } from './config.js';
+import { isPrivateIPv4, probeBridgeHealth } from './gateway.js';
 
 const connectionTimeoutMs = 2000;
 const failedTargetCooldownMs = 30_000;
+const verifiedTargetTtlMs = 60_000;
 export const maxBodyBytes = 25 * 1024 * 1024;
 export const maxUploadBytes = 512 * 1024 * 1024;
 const protectedErrors = {
@@ -23,10 +25,10 @@ function invalidResponse(statusCode) {
   };
 }
 
-function phoneRequest({ method, path, target, token, payload, timeoutMs, ownPort }) {
+function phoneRequest({ method, path, target, address, token, payload, timeoutMs, ownPort }) {
   return new Promise((resolve, reject) => {
     const url = new URL(path, target);
-    const headers = { Accept: 'application/json' };
+    const headers = { Accept: 'application/json', Host: url.host };
     if (token) headers.Authorization = `Bearer ${token}`;
     if (payload !== undefined) {
       headers['Content-Type'] = 'application/json; charset=utf-8';
@@ -36,7 +38,7 @@ function phoneRequest({ method, path, target, token, payload, timeoutMs, ownPort
     let timer;
     let statusCode;
     let dispatched = false;
-    const req = request(url, { method, headers, agent: false }, response => {
+    const req = request(url, { hostname: address, method, headers, agent: false }, response => {
       statusCode = response.statusCode;
       const chunks = [];
       let size = 0;
@@ -70,24 +72,24 @@ function phoneRequest({ method, path, target, token, payload, timeoutMs, ownPort
       resolve(result);
     }
 
-    function fail(timedOut = false) {
+    function fail(reason = 'network') {
       if (Object.hasOwn(protectedErrors, statusCode)) {
         finish(invalidResponse(statusCode));
         return;
       }
       clearTimeout(timer);
-      reject({ dispatched, timedOut });
+      reject({ dispatched, reason, timedOut: reason === 'timeout' });
     }
 
     function deadline(ms) {
       clearTimeout(timer);
       timer = setTimeout(() => {
-        fail(true);
+        fail('timeout');
         req.destroy();
       }, ms);
     }
 
-    req.on('error', () => fail());
+    req.on('error', error => fail(error.code === 'ECONNREFUSED' ? 'refused' : 'network'));
     req.on('socket', socket => {
       socket.once('connect', () => {
         const ip = socket.remoteAddress;
@@ -107,17 +109,50 @@ function phoneRequest({ method, path, target, token, payload, timeoutMs, ownPort
 }
 
 export function createPhoneClient({ config, discovery, adb, gateway = null, now = Date.now, ownPort = () => undefined }) {
-  const failedAt = new Map();
+  const failures = new Map();
+  const verifiedTargets = new Map();
+  const pendingHealth = new Map();
   let lastManualHost = '';
+  let pendingStatus;
 
   function isCooledDown(target) {
-    const timestamp = failedAt.get(target);
-    if (!timestamp) return false;
-    if (now() - timestamp >= failedTargetCooldownMs) {
-      failedAt.delete(target);
-      return false;
+    const failure = failures.get(target);
+    return Boolean(failure && now() - failure.at < failedTargetCooldownMs);
+  }
+
+  function recordFailure(target, reason, manualUrl) {
+    verifiedTargets.delete(target);
+    gateway?.invalidate(target);
+    if (target === manualUrl && lastManualHost && manualTarget(lastManualHost) === target) {
+      failures.set(target, { reason, at: now() });
     }
-    return true;
+  }
+
+  function verifyTarget(target) {
+    const time = now();
+    for (const [url, verified] of verifiedTargets) {
+      if (time >= verified.expiresAt) verifiedTargets.delete(url);
+    }
+    if (verifiedTargets.has(target)) return Promise.resolve(verifiedTargets.get(target));
+
+    function remember(address) {
+      const verified = { address, expiresAt: now() + verifiedTargetTtlMs };
+      verifiedTargets.set(target, verified);
+      return verified;
+    }
+
+    const gatewayHealth = gateway?.getVerified?.(target);
+    if (gatewayHealth?.address) return Promise.resolve(remember(gatewayHealth.address));
+
+    if (pendingHealth.has(target)) return pendingHealth.get(target);
+    let reason = 'network';
+    const pending = probeBridgeHealth(target, {
+      ownPort,
+      onFailure: failure => { reason = failure; },
+    }).then(health => health?.address ? remember(health.address) : { reason })
+      .finally(() => pendingHealth.delete(target));
+    pendingHealth.set(target, pending);
+    return pending;
   }
 
   function addUnique(list, seen, transport, target) {
@@ -128,8 +163,8 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
 
   async function forward(method, path, body, settings = config.get(), discovered = discovery.getLatest()) {
     if (settings.manualPhoneHost !== lastManualHost) {
-      if (lastManualHost) failedAt.delete(manualTarget(lastManualHost));
-      if (settings.manualPhoneHost) failedAt.delete(manualTarget(settings.manualPhoneHost));
+      if (lastManualHost) failures.delete(manualTarget(lastManualHost));
+      if (settings.manualPhoneHost) failures.delete(manualTarget(settings.manualPhoneHost));
       lastManualHost = settings.manualPhoneHost;
     }
 
@@ -140,11 +175,10 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
       ? `http://${discovered.ip}:${discovered.port}` : null;
     const cachedGatewayUrl = settings.preferTransport === 'wifi_first' ? gateway?.getCached() ?? null : null;
 
-    const demoteManual = Boolean(manualUrl && isCooledDown(manualUrl) && (wifiUrl || cachedGatewayUrl));
+    const demoteManual = Boolean(manualUrl && isCooledDown(manualUrl));
     if (!demoteManual && manualUrl) addUnique(candidates, seen, 'manual', manualUrl);
-    if (wifiUrl) addUnique(candidates, seen, 'wifi', wifiUrl);
-    if (cachedGatewayUrl) addUnique(candidates, seen, 'wifi', cachedGatewayUrl);
-    if (demoteManual && manualUrl) addUnique(candidates, seen, 'manual', manualUrl);
+    if (!demoteManual || wifiUrl !== manualUrl) addUnique(candidates, seen, 'wifi', wifiUrl);
+    if (!demoteManual || cachedGatewayUrl !== manualUrl) addUnique(candidates, seen, 'wifi', cachedGatewayUrl);
 
     const payload = body === undefined ? undefined : JSON.stringify(body);
     if (payload !== undefined && Buffer.byteLength(payload) > maxBodyBytes) {
@@ -154,11 +188,21 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
       : path === '/api/action/new-chat' || path === '/api/action/stop' ? 20_000 : 4500;
 
     async function tryTarget(transport, target) {
+      const verified = await verifyTarget(target);
+      if (!verified.address) {
+        recordFailure(target, verified.reason, manualUrl);
+        return { outcome: 'continue' };
+      }
+      const { address } = verified;
       try {
-        const result = await phoneRequest({ method, path, target, token: settings.token, payload, timeoutMs, ownPort });
-        failedAt.delete(target);
-        return { outcome: 'done', response: { ...result, transport, target } };
+        // Reuse the verified peer address even when the target was specified as a hostname.
+        const result = path === '/api/health'
+          ? { statusCode: 200, body: { ok: true } }
+          : await phoneRequest({ method, path, target, address, token: settings.token, payload, timeoutMs, ownPort });
+        failures.delete(target);
+        return { outcome: 'done', response: { ...result, transport, target, address } };
       } catch (failure) {
+        recordFailure(target, failure.reason, manualUrl);
         if (method === 'POST' && failure.dispatched) {
           // v1 request IDs do not provide idempotency across transports after a command reaches the phone.
           return {
@@ -175,8 +219,6 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
             },
           };
         }
-        failedAt.set(target, now());
-        if (target === cachedGatewayUrl) gateway?.invalidate(target);
         return { outcome: 'continue' };
       }
     }
@@ -187,18 +229,23 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
     }
 
     if (settings.preferTransport === 'wifi_first' && gateway) {
-      const detectedGateway = await gateway.detect({ ownPort, exclude: seen });
-      if (detectedGateway && !seen.has(detectedGateway)) {
+      const exclude = demoteManual ? new Set([...seen, manualUrl]) : seen;
+      const detectedGateway = await gateway.detect({ ownPort, exclude });
+      if (detectedGateway && !exclude.has(detectedGateway)) {
         seen.add(detectedGateway);
         const attempt = await tryTarget('wifi', detectedGateway);
         if (attempt.outcome === 'done') return attempt.response;
-        gateway.invalidate(detectedGateway);
       }
     }
 
     const usbUrl = adb.target ?? usbTarget;
     if (!seen.has(usbUrl) && await adb.prepare()) {
+      seen.add(usbUrl);
       const attempt = await tryTarget('usb', usbUrl);
+      if (attempt.outcome === 'done') return attempt.response;
+    }
+    if (demoteManual && !seen.has(manualUrl)) {
+      const attempt = await tryTarget('manual', manualUrl);
       if (attempt.outcome === 'done') return attempt.response;
     }
 
@@ -212,7 +259,7 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
 
   async function resolveTarget(settings = config.get(), discovered = discovery.getLatest()) {
     const probe = await forward('GET', '/api/health', undefined, settings, discovered);
-    return probe.transport && probe.target ? { transport: probe.transport, target: probe.target } : null;
+    return probe.transport && probe.target ? probe : null;
   }
 
   async function streamUpload(incomingRequest, { fileName, mimeType, contentLength }, settings = config.get(), discovered = discovery.getLatest()) {
@@ -227,10 +274,12 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
       };
     }
 
-    const { transport, target } = resolved;
+    const { transport, target, address } = resolved;
+    const manualUrl = settings.manualPhoneHost ? manualTarget(settings.manualPhoneHost) : null;
     const url = new URL('/api/stage-file', target);
     const headers = {
       Accept: 'application/json',
+      Host: url.host,
       'Content-Type': 'application/octet-stream',
       'Content-Length': String(contentLength),
       'X-File-Name': encodeURIComponent(fileName),
@@ -249,16 +298,19 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
         resolve(result);
       };
 
-      const req = request(url, { method: 'POST', headers, agent: false }, response => {
+      const req = request(url, { hostname: address, method: 'POST', headers, agent: false }, response => {
         const statusCode = response.statusCode ?? 503;
         const chunks = [];
         let size = 0;
-        response.on('error', () => done({
-          statusCode: 503,
-          body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Phone disconnected during file upload.' },
-          transport,
-          target,
-        }));
+        response.on('error', () => {
+          if (!settled) recordFailure(target, 'network', manualUrl);
+          done({
+            statusCode: 503,
+            body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Phone disconnected during file upload.' },
+            transport,
+            target,
+          });
+        });
         response.on('data', chunk => {
           size += chunk.length;
           if (size > 64 * 1024) {
@@ -285,6 +337,7 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
       const resetDeadline = ms => {
         clearTimeout(timer);
         timer = setTimeout(() => {
+          recordFailure(target, 'timeout', manualUrl);
           incomingRequest.unpipe(req);
           req.destroy();
           done({
@@ -296,7 +349,8 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
         }, ms);
       };
 
-      req.on('error', () => {
+      req.on('error', error => {
+        if (!settled) recordFailure(target, error.code === 'ECONNREFUSED' ? 'refused' : 'network', manualUrl);
         incomingRequest.unpipe(req);
         done({
           statusCode: 503,
@@ -330,21 +384,41 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
     });
   }
 
+  async function inspectStatus(settings) {
+    const discoveredWifi = discovery.getLatest();
+    const status = await forward('GET', '/api/status', undefined, settings, discoveredWifi);
+    const paired = Boolean(settings.token) && status.statusCode !== 401;
+    const manualHost = settings.manualPhoneHost;
+    const manualFailure = manualHost ? failures.get(manualTarget(manualHost))?.reason ?? null : null;
+    const code = status.transport ? paired ? 'CONNECTED' : 'UNAUTHORIZED'
+      : manualFailure ? 'MANUAL_UNREACHABLE' : 'PHONE_UNREACHABLE';
+    return {
+      transport: status.transport,
+      activeTarget: status.target,
+      discoveredWifi,
+      usb: await adb.getStatus(),
+      paired,
+      phoneStatus: status.transport ? status.body : null,
+      diagnostic: {
+        code,
+        manualHost: settings.token ? manualHost.replaceAll(settings.token, '[redacted]') : manualHost,
+        manualFailure,
+        gatewayChecked: (gateway?.getCheckedGateways?.() ?? []).filter(isPrivateIPv4),
+      },
+    };
+  }
+
   return {
     forward,
     streamUpload,
-    async status() {
+    status() {
       const settings = config.get();
-      const discoveredWifi = discovery.getLatest();
-      const status = await forward('GET', '/api/status', undefined, settings, discoveredWifi);
-      return {
-        transport: status.transport,
-        activeTarget: status.target,
-        discoveredWifi,
-        usb: await adb.getStatus(),
-        paired: Boolean(settings.token) && status.statusCode !== 401,
-        phoneStatus: status.transport ? status.body : null,
-      };
+      if (pendingStatus?.settings === settings) return pendingStatus.promise;
+      const promise = inspectStatus(settings).finally(() => {
+        if (pendingStatus?.promise === promise) pendingStatus = undefined;
+      });
+      pendingStatus = { settings, promise };
+      return promise;
     },
   };
 }

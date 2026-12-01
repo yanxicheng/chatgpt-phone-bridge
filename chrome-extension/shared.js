@@ -54,6 +54,29 @@
     return "未连接";
   }
 
+  function connectionStatus(result, manualHost = "") {
+    if (!result.ok) {
+      if (result.code === "RELAY_UNAVAILABLE" || result.code === "TIMEOUT") {
+        return { label: "中继离线", connected: false, message: "请启动本机 PC Bridge，并确认它能正常响应。" };
+      }
+      return { label: "未连接", connected: false, message: describeError(result) };
+    }
+    if (result.transport) {
+      if (result.paired === false) {
+        return { label: "未配对", connected: false, message: "手机已连通，请核对扩展保存的配对令牌是否与手机 App 一致。" };
+      }
+      return { label: connectionLabel(result.transport), connected: true, message: "" };
+    }
+    const address = result.diagnostic?.manualHost || manualHost;
+    const reason = {
+      timeout: "连接超时", refused: "拒绝连接", not_bridge: "未返回有效的桥接健康响应", network: "网络连接失败"
+    }[result.diagnostic?.manualFailure];
+    const message = address
+      ? "手动地址 " + address + " " + (reason || "当前不可达") + "。请核对手机 App 当前 IP，或清空地址使用自动发现，并检查代理 TUN 的局域网路由。"
+      : "请确认手机 App 的桥接服务正在运行，并检查 Wi-Fi 或 USB 连接。";
+    return { label: "未连接", connected: false, message };
+  }
+
   async function call(type, body) {
     try {
       const response = await chrome.runtime.sendMessage({ target: "bridge", type, body });
@@ -63,5 +86,5 @@
     }
   }
 
-  globalThis.PhoneBridge = Object.freeze({ call, connectionLabel, conversationUrl, describeError, isSendShortcut });
+  globalThis.PhoneBridge = Object.freeze({ call, connectionLabel, connectionStatus, conversationUrl, describeError, isSendShortcut });
 })();

@@ -183,9 +183,24 @@ CORS allows `chrome-extension://*`, `http://127.0.0.1:*`, `http://localhost:*` (
   },
   "paired": true,
   "queueLength": 0,
-  "phoneStatus": { "...phone /api/status payload..." }
+  "phoneStatus": { "...phone /api/status payload..." },
+  "diagnostic": {
+    "code": "CONNECTED",
+    "manualHost": "",
+    "manualFailure": null,
+    "gatewayChecked": ["192.168.1.1"]
+  }
 }
 ```
+
+The optional diagnostic object contains the configured manual host (or an empty
+string), the last manual failure (timeout, refused, not_bridge, network, or
+null), and the latest private IPv4 gateway candidates. Its code is CONNECTED,
+UNAUTHORIZED, MANUAL_UNREACHABLE, or PHONE_UNREACHABLE. It contains no pairing
+token. Concurrent status requests for the same configuration share a probe.
+The relay checks the unauthenticated phone health response before sending a
+Bearer token to a new target. Successful health checks are cached for up to
+60 seconds and invalidated on connection failure.
 
 ### `GET /api/config`
 Returns persisted preferences (never exposes full raw token; returns `hasToken: boolean`, `tokenPreview: "ab12...ef89"`):
@@ -214,10 +229,11 @@ Forwards `{ stagedIds }` to phone `POST /api/stage-file/cancel` to delete unsubm
 ### `POST /api/send`
 - Enqueues the send job into an in-memory **FIFO serial queue** so concurrent sends never collide in ChatGPT's input box.
 - Selects transport automatically:
-  1. Manual phone host (if set and reachable), else
-  2. Discovered Wi-Fi LAN beacon target (when `preferTransport === "wifi_first"`), else
-  3. USB `adb forward` (`http://127.0.0.1:19766`).
-  If Wi-Fi fails with a network error and USB is available, seamlessly retries via USB before failing with `PHONE_DISCONNECTED`.
+  1. Manual phone host, when configured and outside its 30-second failure cooldown.
+  2. Discovered Wi-Fi target, cached hotspot gateway, then live gateway detection in Wi-Fi priority mode.
+  3. USB ADB forwarding on local TCP port 19766.
+  4. Manual phone host during its failure cooldown, if no automatic route worked.
+  A request that may already have reached the phone is never retried across transports.
 - Returns phone response augmented with `transportUsed: "wifi" | "usb" | "manual"`.
 
 ### `POST /api/action/new-chat`

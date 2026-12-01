@@ -31,3 +31,4 @@ android-companion/app/build/
 *.aab
 *.keystore
 *.jks
+.codex-bridge/

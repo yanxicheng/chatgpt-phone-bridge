@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { readFile as fsReadFile } from 'node:fs/promises';
 import { request } from 'node:http';
+import { networkInterfaces as osNetworkInterfaces } from 'node:os';
 
 const healthTimeoutMs = 800;
 const maxHealthBytes = 16 * 1024;
@@ -14,29 +15,43 @@ export function isPrivateIPv4(address) {
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
-export function parseWindowsRouteGateways(output) {
+const virtualWindowsInterface = /(?:clash|mihomo|vethernet|hyper-v|tailscale|wireguard|zerotier|loopback|wintun)|\b(?:meta|tun|tap|wsl|tunnel|vpn)\b/i;
+const windowsWifiInterface = /\b(?:wi[\s-]?fi|wlan|wireless)\b|无线/i;
+
+function windowsRouteEntries(output) {
   const entries = [];
-  let inActive = false;
-  for (const rawLine of String(output ?? '').split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (/^Active Routes:/i.test(line)) {
-      inActive = true;
-      continue;
-    }
-    if (inActive && (/^Persistent Routes:/i.test(line) || /^={5,}$/.test(line))) {
-      inActive = false;
-      continue;
-    }
-    if (!inActive) continue;
-    const match = /^0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)\s+\d+\.\d+\.\d+\.\d+\s+(\d+)$/.exec(line);
+  for (const line of String(output ?? '').split(/\r?\n/)) {
+    // Persistent routes lack the interface IP column.
+    const match = /^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s*$/.exec(line);
     if (!match) continue;
-    const [, gateway, metricText] = match;
-    if (isPrivateIPv4(gateway)) {
-      entries.push({ gateway, metric: Number(metricText) });
+    const [, gateway, interfaceIp, metric] = match;
+    if (isPrivateIPv4(gateway) && isPrivateIPv4(interfaceIp)) {
+      entries.push({ gateway, interfaceIp, metric: Number(metric) });
     }
   }
-  entries.sort((left, right) => left.metric - right.metric);
+  return entries.sort((left, right) => left.metric - right.metric);
+}
+
+function uniqueGateways(entries) {
   return [...new Set(entries.map(item => item.gateway))];
+}
+
+export function parseWindowsRouteGateways(output) {
+  return uniqueGateways(windowsRouteEntries(output));
+}
+
+function windowsInterfaceGateways(entries, interfaces) {
+  const byAddress = new Map();
+  for (const [name, addresses] of Object.entries(interfaces)) {
+    const rank = virtualWindowsInterface.test(name) ? 3 : windowsWifiInterface.test(name) ? 0 : 1;
+    for (const { address } of addresses ?? []) {
+      byAddress.set(address, Math.min(rank, byAddress.get(address) ?? rank));
+    }
+  }
+  const rankOf = entry => byAddress.get(entry.interfaceIp) ?? 2;
+  // Unknown aliases are safe to probe. Known virtual-only routes have no physical fallback.
+  return uniqueGateways(entries.filter(entry => rankOf(entry) < 3)
+    .sort((left, right) => rankOf(left) - rankOf(right)));
 }
 
 export function parseLinuxProcRouteGateways(content) {
@@ -74,10 +89,12 @@ export async function listDefaultGateways({
   platform = process.platform,
   exec = runCommand,
   readFile = path => fsReadFile(path, 'utf8'),
+  networkInterfaces = osNetworkInterfaces,
 } = {}) {
   try {
     if (platform === 'win32') {
-      return parseWindowsRouteGateways(await exec('route', ['PRINT', '0.0.0.0']));
+      const entries = windowsRouteEntries(await exec('route', ['PRINT', '0.0.0.0']));
+      return windowsInterfaceGateways(entries, networkInterfaces());
     }
     if (platform === 'linux') {
       return parseLinuxProcRouteGateways(await readFile('/proc/net/route'));
@@ -91,13 +108,18 @@ export async function listDefaultGateways({
   return [];
 }
 
-export function probeBridgeHealth(target, { timeoutMs = healthTimeoutMs, ownPort = () => undefined } = {}) {
+export function probeBridgeHealth(target, {
+  timeoutMs = healthTimeoutMs, ownPort = () => undefined, onFailure = () => {},
+} = {}) {
   return new Promise(resolve => {
     let settled = false;
-    const finish = value => {
+    let timer;
+    let address;
+    const finish = (value, reason) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (reason) onFailure(reason);
       resolve(value);
     };
 
@@ -105,25 +127,30 @@ export function probeBridgeHealth(target, { timeoutMs = healthTimeoutMs, ownPort
     try {
       url = new URL('/api/health', target);
     } catch {
-      finish(null);
+      finish(null, 'not_bridge');
       return;
     }
 
-    // Never send Authorization headers while probing unverified gateway candidates.
+    if (url.protocol !== 'http:' || url.username || url.password) {
+      finish(null, 'not_bridge');
+      return;
+    }
+
+    // Health probes never send Authorization headers.
     const req = request(url, { method: 'GET', headers: { Accept: 'application/json' }, agent: false }, response => {
       if (response.statusCode !== 200) {
-        response.resume();
-        finish(null);
+        finish(null, 'not_bridge');
+        response.destroy();
         return;
       }
       const chunks = [];
       let size = 0;
-      response.on('error', () => finish(null));
+      response.on('error', () => finish(null, 'network'));
       response.on('data', chunk => {
         size += chunk.length;
         if (size > maxHealthBytes) {
+          finish(null, 'not_bridge');
           response.destroy();
-          finish(null);
           return;
         }
         chunks.push(chunk);
@@ -134,6 +161,7 @@ export function probeBridgeHealth(target, { timeoutMs = healthTimeoutMs, ownPort
           if (body?.ok === true && body.service === 'chatgpt-phone-bridge' && body.version === 1) {
             finish({
               target: url.origin,
+              address,
               deviceModel: typeof body.deviceModel === 'string' ? body.deviceModel.slice(0, 120) : '',
             });
             return;
@@ -141,25 +169,26 @@ export function probeBridgeHealth(target, { timeoutMs = healthTimeoutMs, ownPort
         } catch {
           // Ignore non-bridge responses.
         }
-        finish(null);
+        finish(null, 'not_bridge');
       });
     });
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
+      finish(null, 'timeout');
       req.destroy();
-      finish(null);
     }, timeoutMs);
 
-    req.on('error', () => finish(null));
+    req.on('error', error => finish(null, error.code === 'ECONNREFUSED' ? 'refused' : 'network'));
     req.on('socket', socket => {
       socket.once('connect', () => {
         const ip = socket.remoteAddress;
         const loopback = ip === '::1' || ip?.startsWith('127.') || ip?.startsWith('::ffff:127.');
         if (loopback && socket.remotePort === ownPort()) {
           req.destroy();
-          finish(null);
+          finish(null, 'not_bridge');
           return;
         }
+        address = ip;
         req.end();
       });
     });
@@ -176,8 +205,10 @@ export function createGatewayDetector({
 } = {}) {
   let cached = null;
   let cachedAt = 0;
+  let cachedHealth = null;
   let lastMissAt = 0;
   let pending = null;
+  let checkedGateways = [];
 
   function getCached() {
     return cached && now() - cachedAt < ttlMs ? cached : null;
@@ -185,10 +216,13 @@ export function createGatewayDetector({
 
   return {
     getCached,
+    getVerified: target => getCached() === target ? cachedHealth : null,
+    getCheckedGateways: () => [...checkedGateways],
     invalidate(target) {
       if (!target || cached === target) {
         cached = null;
         cachedAt = 0;
+        cachedHealth = null;
       }
     },
     async detect({ ownPort = () => undefined, exclude = new Set() } = {}) {
@@ -199,6 +233,7 @@ export function createGatewayDetector({
 
       pending = (async () => {
         const gateways = (await listGateways()).slice(0, 3);
+        checkedGateways = gateways.filter(isPrivateIPv4);
         const candidates = gateways
           .map(ip => `http://${ip}:${port}`)
           .filter(target => !exclude.has(target));
@@ -210,6 +245,7 @@ export function createGatewayDetector({
         const verified = results.find(Boolean);
         if (verified) {
           cached = verified.target;
+          cachedHealth = verified;
           cachedAt = now();
           lastMissAt = 0;
           return cached;

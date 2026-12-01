@@ -121,40 +121,30 @@ class MainActivity : Activity() {
 
     private fun wifiIpv4(): String? {
         val connectivity = getSystemService(ConnectivityManager::class.java)
-        return connectivity.allNetworks.firstNotNullOfOrNull { network ->
-            if (connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) != true) {
-                return@firstNotNullOfOrNull null
-            }
-            connectivity.getLinkProperties(network)?.linkAddresses?.firstOrNull { it.address is Inet4Address }?.address?.hostAddress
+        val candidates = connectivity.allNetworks.asSequence().mapNotNull { network ->
+            val caps = connectivity.getNetworkCapabilities(network) ?: return@mapNotNull null
+            WifiIpv4Candidate(
+                hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                addresses = sequence {
+                    val links = connectivity.getLinkProperties(network)?.linkAddresses.orEmpty()
+                    yieldAll(links.asSequence().map { it.address })
+                },
+            )
         }
+        return selectWifiIpv4(candidates)
     }
 
     private fun hotspotOrLanIpv4(): String? {
-        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }.getOrDefault(emptyList())
-        val candidates = interfaces
-            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
-            .flatMap { iface ->
-                val name = iface.name.orEmpty().lowercase()
-                val priority = when {
-                    name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") -> 0
-                    name.startsWith("wlan") || name.startsWith("rndis") || name.startsWith("usb") -> 1
-                    name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("tun") -> 9
-                    else -> 2
-                }
-                iface.inetAddresses.toList()
-                    .filterIsInstance<Inet4Address>()
-                    .mapNotNull { addr -> addr.hostAddress?.takeIf { isPrivateIpv4(addr) }?.let { priority to it } }
-            }
-            .filter { it.first < 9 }
-            .sortedBy { it.first }
-        return candidates.firstOrNull()?.second
-    }
-
-    private fun isPrivateIpv4(address: Inet4Address): Boolean {
-        val bytes = address.address
-        val a = bytes[0].toInt() and 0xFF
-        val b = bytes[1].toInt() and 0xFF
-        return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
+        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
+            .getOrDefault(emptyList())
+        val addresses = interfaces.asSequence().flatMap { iface ->
+            val priority = iface.lanPriority() ?: return@flatMap emptySequence()
+            iface.inetAddresses.toList().asSequence()
+                .filterIsInstance<Inet4Address>()
+                .map { priority to it }
+        }
+        return selectLanIpv4(addresses)
     }
 
     private fun copyToken() {

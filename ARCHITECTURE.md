@@ -111,9 +111,11 @@ Manifest V3 的 Service Worker 存在约 30 秒的空闲/请求存活上限，�
 - **目标优先级与无感切换**（`client.js`、`gateway.js`）：
   1. `manualPhoneHost`（若已配置手动 IP/端口，优先应对拦截广播包的校园网/企业网）。
   2. UDP `19767` 自动发现的 Wi-Fi / 热点目标（当 `preferTransport === 'wifi_first'` 且 12 秒内有活跃信标；`discovery.js` **只信任 UDP 包底层的 `rinfo.address`**，绝不信任 JSON 里自报的 IP）。
-  3. **手机热点默认网关自动探测**（`gateway.js`）：当手动地址与 UDP 广播均不可达时（例如 Windows 防火墙在公用热点网络拦截了入站 UDP `19767`），读取当前活动路由表的私有 IPv4 默认网关（Windows 解析 `route PRINT 0.0.0.0` 的 `Active Routes:`、Linux 读 `/proc/net/route`、macOS 读 `route -n get default`），先发**不带 `Authorization` 头**的 `GET /api/health`（`800ms` 超时）验证 `service === 'chatgpt-phone-bridge'` 后才将其加入已认证目标，绝不向陌生路由器泄露配对令牌。
+  3. **手机热点默认网关自动探测**（gateway.js）：Windows 按语言无关的五列数字路由解析网关，匹配本机接口 IPv4，过滤常见虚拟网卡并优先选择 Wi-Fi。Linux 与 macOS 使用原有路由来源。候选网关先做无令牌健康检查。
   4. USB 兜底通道（`adb.js` 检测唯一在线的物理 USB 设备，并幂等创建 `adb forward --no-rebind tcp:19766 tcp:19765`）。
-  - **失效旧 IP 冷却避让**：当 `manualPhoneHost` 连接失败并成功切到自动发现/热点网关时，失效的手动目标会进入 `30s` 冷却期并降权至健康无线目标之后（切换回原网络或修改配置时立刻失效复原），避免在校园网与手机热点之间切换时每次请求白等 2 秒连接超时。
+  - **失效旧 IP 冷却避让**：手动地址失败后，在 30 秒内排到 UDP 发现、网关探测和 USB 之后。修改地址或同一地址连接成功会清除失败记录。
+  - **无令牌预检**：每个新目标先通过 /api/health 的服务名和协议版本核验。认证请求复用通过预检的对端 IP，验证缓存最长 60 秒，连接失败立即清除。
+  - **连接诊断**：并发状态轮询共用一次探测，/api/status 可返回不含配对令牌的 diagnostic。
 - **防自环保护**（`client.js:90-97`）：在 TCP `socket.once('connect')` 回调触发、尚未发送 HTTP 请求前，若检测到 `remoteAddress` 为回环地址且 `remotePort === ownPort()`，直接销毁连接，防止误配本机 `127.0.0.1:19765` 造成死循环。
 - **已下发不重发（At-most-once across transports）**（`client.js:36, 71-141`）：
   - 连接阶段超时为 `2000ms`；此时 `dispatched === false`，若 Wi-Fi 连不上，循环会无缝切到下一个候选通道（如 USB）。

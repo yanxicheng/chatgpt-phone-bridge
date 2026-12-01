@@ -12,6 +12,7 @@ const profile = await mkdtemp(path.join(tempParent, '.smoke-'));
 const requests = [];
 const config = { ok: true, hasToken: false, manualPhoneHost: '', preferTransport: 'wifi_first', sendShortcut: 'enter', autoRefresh: false, alignSessionDefault: true };
 let delay = 0;
+let status = { ok: true, transport: "wifi", queueLength: 3, paired: true };
 const nap = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://invalid.invalid');
@@ -32,7 +33,7 @@ const server = createServer(async (request, response) => {
   const body = rawBuffer.length ? JSON.parse(rawBuffer) : undefined;
   requests.push({ path: url.pathname, method: request.method, body });
   let payload = { ok: true };
-  if (url.pathname === '/api/status') payload = { ok: true, transport: 'wifi', queueLength: 3, paired: true };
+  if (url.pathname === '/api/status') payload = status;
   if (url.pathname === '/api/config') {
     if (body) {
       const { token, ...updates } = body;
@@ -380,8 +381,24 @@ try {
   assert.deepEqual(configPost, { token: fakeToken, manualPhoneHost: '192.0.2.25', preferTransport: 'wifi_first' });
   assert.equal(await popup("document.querySelector('#token').value"), '');
   assert.match(await popup("document.querySelector('#token-status').textContent"), /0123\.\.\.cdef/u);
+  const refreshPopup = () => popup("document.querySelector('#refresh').click()");
+  status = { ok: true, transport: null, queueLength: 0, diagnostic: {
+    manualHost: '192.0.2.25', manualFailure: 'timeout',
+  } };
+  await refreshPopup();
+  await waitFor(() => popup("document.querySelector('#connection').textContent === '未连接手机' && document.querySelector('#feedback').textContent.includes('192.0.2.25')"), 'manual address diagnostic');
+  status = { ok: true, transport: 'wifi', queueLength: 0, paired: false };
+  await refreshPopup();
+  await waitFor(() => popup("document.querySelector('#connection').textContent === '未配对' && document.querySelector('#feedback').textContent.includes('配对令牌')"), 'unpaired diagnostic');
+  status = { ok: false, code: 'RELAY_UNAVAILABLE' };
+  await refreshPopup();
+  await waitFor(() => popup("document.querySelector('#connection').textContent === '中继离线' && document.querySelector('#feedback').textContent.includes('PC Bridge')"), 'relay offline diagnostic');
+  await cdp('Target.closeTarget', { targetId: popupTarget });
+  await cdp('Page.bringToFront', {}, sessionId);
+  await onNode('message', function () { this.dispatchEvent(new FocusEvent('focus')); });
+  await waitFor(async () => (await text('pill-status')) === '中继离线', 'panel relay offline status');
   await Promise.all(paused);
-  console.log("Chromium smoke passed strict CSP (frame-src 'self'), iframe focus, 0 host capture events, empty host composer, exact Chinese/ASCII relay text, IME, paste/base64, session, refresh and pairing.");
+  console.log("Chromium smoke passed strict CSP (frame-src 'self'), iframe focus, 0 host capture events, empty host composer, exact Chinese/ASCII relay text, IME, paste/base64, session, refresh, pairing and connection diagnostics.");
 } catch (error) {
   console.error(error, stderr.join('').slice(0, 1500), requests.map((request) => `${request.method} ${request.path}`));
   process.exitCode = 1;

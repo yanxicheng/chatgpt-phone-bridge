@@ -13,6 +13,7 @@ const testDirectory = fileURLToPath(new URL('./', import.meta.url));
 const disconnected = { connected: false, serial: null, forwardReady: false };
 const usbReady = { connected: true, serial: 'MOCK_PHONE', forwardReady: true };
 const limit = 25 * 1024 * 1024;
+const bridgeHealth = { ok: true, service: 'chatgpt-phone-bridge', version: 1 };
 
 async function listen(t, server) {
   t.after(() => new Promise(resolve => {
@@ -26,7 +27,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function makePhone(t, handle) {
+async function makePhone(t, handle, handleHealth) {
   const requests = [];
   const url = await listen(t, createServer(async (req, res) => {
     const chunks = [];
@@ -34,6 +35,11 @@ async function makePhone(t, handle) {
     const payload = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
     const call = { path: req.url, method: req.method, authorization: req.headers.authorization, payload };
     requests.push(call);
+    if (req.url === '/api/health') {
+      if (handleHealth) await handleHealth(call, res);
+      else phoneJson(res, 200, bridgeHealth);
+      return;
+    }
     if (handle && await handle(call, res)) return;
     const body = req.url === '/api/action/stop' ? { ok: true, stopped: true }
       : req.url === '/api/status' ? { ok: true, deviceModel: 'Xiaomi mock' }
@@ -59,13 +65,14 @@ async function makeBridge(t, settings = {}, { wifi, usb, gateway = null, now = D
     lastSeenAt: '2026-11-29T00:00:00.000Z',
   } : null;
   let prepares = 0;
-  const url = await listen(t, createBridgeServer({
+  const server = createBridgeServer({
     config, discovery: { getLatest: () => discoveredWifi },
     adb: { target: usb, getStatus: async () => usb ? usbReady : disconnected,
       prepare: async () => { prepares++; return Boolean(usb); } },
     gateway, now,
-  }));
-  return { url, config, discoveredWifi, get prepares() { return prepares; } };
+  });
+  const url = await listen(t, server);
+  return { url, server, config, discoveredWifi, get prepares() { return prepares; } };
 }
 
 async function call(bridge, path, body = undefined, options = {}) {
@@ -95,15 +102,18 @@ test('loopback relay masks pairing config and forwards UTF-8 text, images, statu
   assert.equal(sent.status, 200);
   assert.equal(sent.body.transportUsed, 'manual');
   assert.match(sent.body.requestId, /^[a-f0-9-]{36}$/);
-  assert.deepEqual(phone.requests[0], { path: '/api/send', method: 'POST', authorization: `Bearer ${token}`,
+  assert.equal(phone.requests[0].path, '/api/health');
+  assert.equal(phone.requests[0].authorization, undefined);
+  assert.deepEqual(phone.requests[1], { path: '/api/send', method: 'POST', authorization: `Bearer ${token}`,
     payload: { ...payload, requestId: sent.body.requestId, alignSession: false } });
   const status = await call(bridge, '/api/status');
   assert.deepEqual(status.body, {
     ok: true, bridgeVersion: 1, transport: 'manual', activeTarget: phone.url, discoveredWifi: null,
     usb: disconnected, paired: true, phoneStatus: { ok: true, deviceModel: 'Xiaomi mock' }, queueLength: 0,
+    diagnostic: { code: 'CONNECTED', manualHost: phone.url, manualFailure: null, gatewayChecked: [] },
   });
   assert.deepEqual((await call(bridge, '/api/probe/ui')).body, { ok: true, nodes: [{ className: 'Mock' }] });
-  assert.ok(phone.requests.every(item => item.authorization === `Bearer ${token}`));
+  assert.ok(phone.requests.slice(1).every(item => item.authorization === `Bearer ${token}`));
 });
 
 test('loopback accepts trusted extension and loopback origins, denies bad origins and blocks rebinding Host', async t => {
@@ -193,7 +203,7 @@ test('the relay forwards exactly 25 MiB of valid UTF-8 JSON', { timeout: 8000 },
   const result = await call(bridge, '/api/send', body);
   assert.equal(result.status, 200);
   assert.equal(result.body.requestId, 'boundary');
-  assert.equal(Buffer.byteLength(JSON.stringify(phone.requests[0].payload)), limit);
+  assert.equal(Buffer.byteLength(JSON.stringify(phone.requests[1].payload)), limit);
 });
 
 test('new chat and sends execute FIFO; stop executes while a send is pending', { timeout: 8500 }, async t => {
@@ -263,7 +273,7 @@ test('beacon is preferred by default; USB preference and discovery state are ind
   assert.equal(status.transport, 'usb');
   assert.deepEqual(status.discoveredWifi, bridge.discoveredWifi);
   assert.equal((await call(bridge, '/api/send', { text: 'USB' })).body.transportUsed, 'usb');
-  assert.equal(wifi.requests.length, 1);
+  assert.deepEqual(wifi.requests.map(item => item.path), ['/api/health', '/api/send']);
 });
 
 test('phone business results and a lost response after dispatch never trigger duplicate sends', async t => {
@@ -300,6 +310,7 @@ test('unreachable targets expose a disconnected status and protocol 503', async 
   assert.deepEqual((await call(bridge, '/api/status')).body, {
     ok: true, bridgeVersion: 1, transport: null, activeTarget: null, discoveredWifi: null, usb: disconnected,
     paired: false, queueLength: 0, phoneStatus: null,
+    diagnostic: { code: 'PHONE_UNREACHABLE', manualHost: '', manualFailure: null, gatewayChecked: [] },
   });
   const sent = await call(bridge, '/api/send', { text: 'No phone' });
   assert.equal(sent.status, 503);
@@ -311,13 +322,7 @@ test('stale manual host cools down automatically and falls through to verified h
   const staleManualUrl = await listen(t, closedServer);
   await new Promise(resolve => closedServer.close(resolve));
 
-  const hotspotPhone = await makePhone(t, (item, res) => {
-    if (item.path === '/api/health') {
-      phoneJson(res, 200, { ok: true, service: 'chatgpt-phone-bridge', version: 1, deviceModel: 'Xiaomi Hotspot' });
-      return true;
-    }
-    return false;
-  });
+  const hotspotPhone = await makePhone(t);
   const hotspotPort = Number(new URL(hotspotPhone.url).port);
   let now = 50_000;
   let healthProbes = 0;
@@ -347,6 +352,113 @@ test('stale manual host cools down automatically and falls through to verified h
   assert.equal(second.body.transport, 'wifi');
   assert.equal(second.body.activeTarget, hotspotPhone.url);
   assert.equal(healthProbes, 1);
+  assert.equal(hotspotPhone.requests.filter(item => item.path === '/api/health').length, 1);
+  assert.equal(second.body.diagnostic.manualFailure, 'refused');
+  assert.deepEqual(second.body.diagnostic.gatewayChecked, []);
+});
+
+test('non-bridge and timed-out addresses receive only unauthenticated health probes', async t => {
+  for (const [reason, respond] of [
+    ['not_bridge', (_, res) => phoneJson(res, 200, { ...bridgeHealth, version: 2 })],
+    ['timeout', () => {}],
+  ]) {
+    const phone = await makePhone(t, undefined, respond);
+    const bridge = await makeBridge(t, { token, manualPhoneHost: phone.url });
+    const status = (await call(bridge, '/api/status')).body;
+    assert.deepEqual(status.diagnostic, {
+      code: 'MANUAL_UNREACHABLE', manualHost: phone.url, manualFailure: reason, gatewayChecked: [],
+    });
+    assert.equal(JSON.stringify(status).includes(token), false);
+    assert.equal((await call(bridge, '/api/send', { text: 'Do not dispatch' })).status, 503);
+    assert.deepEqual(phone.requests.map(({ path, authorization }) => [path, authorization]),
+      [['/api/health', undefined], ['/api/health', undefined]]);
+  }
+});
+
+test('cooled manual address follows live gateway detection and USB, and a new address goes first', async t => {
+  const events = [];
+  const stale = await makePhone(t, undefined, (_, res) => {
+    events.push('manual');
+    phoneJson(res, 200, { ok: true });
+  });
+  const hotspot = await makePhone(t);
+  const usb = await makePhone(t);
+  const replacement = await makePhone(t);
+  const gateway = createGatewayDetector({
+    port: Number(new URL(hotspot.url).port), now: () => now,
+    listGateways: async () => {
+      events.push('gateway');
+      return useGateway ? ['127.0.0.1'] : [];
+    },
+  });
+  let now = 100_000;
+  let useGateway = false;
+  const bridge = await makeBridge(t, { token, manualPhoneHost: stale.url }, { usb: usb.url, gateway, now: () => now });
+  assert.equal((await call(bridge, '/api/status')).body.transport, 'usb');
+  assert.deepEqual(events.splice(0), ['manual', 'gateway']);
+  now += 5_000;
+  assert.equal((await call(bridge, '/api/status')).body.transport, 'usb');
+  assert.deepEqual(events.splice(0), ['gateway']);
+  now += 5_000;
+  useGateway = true;
+  assert.equal((await call(bridge, '/api/status')).body.transport, 'wifi');
+  assert.deepEqual(events.splice(0), ['gateway']);
+  await call(bridge, '/api/config', { manualPhoneHost: replacement.url });
+  const status = (await call(bridge, '/api/status')).body;
+  assert.equal(status.transport, 'manual');
+  assert.equal(status.activeTarget, replacement.url);
+  assert.equal(status.diagnostic.manualFailure, null);
+});
+
+test('concurrent status coalesces probes and reports pairing failure without exposing the token', async t => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const phone = await makePhone(t, async (item, res) => {
+    if (item.path !== '/api/status') return false;
+    await held;
+    phoneJson(res, 401, { ok: false, code: 'UNAUTHORIZED' });
+    return true;
+  });
+  const bridge = await makeBridge(t, { token, manualPhoneHost: phone.url });
+  let requestsSeen = 0;
+  const secondEntered = new Promise(resolve => {
+    bridge.server.on('request', req => {
+      if (req.url === '/api/status' && ++requestsSeen === 2) resolve();
+    });
+  });
+  const first = call(bridge, '/api/status');
+  const second = call(bridge, '/api/status');
+  await secondEntered;
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.deepEqual(a.body, b.body);
+  assert.equal(a.body.paired, false);
+  assert.equal(a.body.diagnostic.code, 'UNAUTHORIZED');
+  assert.equal(JSON.stringify(a.body).includes(token), false);
+  assert.deepEqual(phone.requests.map(item => item.path), ['/api/health', '/api/status']);
+});
+
+test('verification expires and is cleared after a failed authenticated connection', async t => {
+  let now = 100_000;
+  let disconnect = false;
+  let allowHealth = true;
+  const phone = await makePhone(t, (_, res) => {
+    if (!disconnect) return false;
+    res.destroy();
+    return true;
+  }, (_, res) => phoneJson(res, 200, allowHealth ? bridgeHealth : { ok: true }));
+  const bridge = await makeBridge(t, { token, manualPhoneHost: phone.url }, { now: () => now });
+  assert.equal((await call(bridge, '/api/status')).body.transport, 'manual');
+  now += 60_000;
+  assert.equal((await call(bridge, '/api/status')).body.transport, 'manual');
+  disconnect = true;
+  assert.equal((await call(bridge, '/api/status')).body.transport, null);
+  allowHealth = false;
+  assert.equal((await call(bridge, '/api/status')).body.diagnostic.manualFailure, 'not_bridge');
+  assert.deepEqual(phone.requests.map(({ path, authorization }) => [path, Boolean(authorization)]), [
+    ['/api/health', false], ['/api/status', true], ['/api/health', false],
+    ['/api/status', true], ['/api/status', true], ['/api/health', false],
+  ]);
 });
 
 test('streaming /api/upload pipes raw bytes to phone /api/stage-file and /api/send forwards stagedFiles', async t => {

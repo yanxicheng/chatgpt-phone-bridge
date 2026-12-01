@@ -5,6 +5,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -27,16 +28,21 @@ internal class LanBeaconSender(deviceModel: String) : AutoCloseable {
     }
 
     private fun broadcast() {
-        val addresses = linkedSetOf(InetAddress.getByName("255.255.255.255"))
-        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
-            .flatMap { it.interfaceAddresses }
-            .mapNotNull { it.broadcast as? Inet4Address }
-            .forEach(addresses::add)
-        DatagramSocket().use { socket ->
-            socket.broadcast = true
-            for (address in addresses) {
-                runCatching { socket.send(DatagramPacket(packet, packet.size, address, BEACON_PORT)) }
+        val limitedBroadcast = InetAddress.getByName("255.255.255.255")
+        val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+        for (iface in interfaces) {
+            if (iface.lanPriority() == null) continue
+            for (link in iface.interfaceAddresses) {
+                val source = link.address as? Inet4Address ?: continue
+                val destinations = setOfNotNull(link.broadcast, limitedBroadcast)
+                runCatching {
+                    DatagramSocket(InetSocketAddress(source, 0)).use { socket ->
+                        socket.broadcast = true
+                        for (address in destinations) {
+                            runCatching { socket.send(DatagramPacket(packet, packet.size, address, BEACON_PORT)) }
+                        }
+                    }
+                }
             }
         }
     }

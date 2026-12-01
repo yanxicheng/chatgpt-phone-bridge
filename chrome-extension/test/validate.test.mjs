@@ -118,6 +118,25 @@ test("UI has Chinese feedback for protocol failures and renders Wi-Fi, USB and d
   assert.match(ui.describeError({ code: "PHONE_DISCONNECTED", transportUsed: "wifi" }), /确认结果再重试/u);
 });
 
+test("status feedback distinguishes relay, pairing and manual address failures", () => {
+  for (const code of ["RELAY_UNAVAILABLE", "TIMEOUT"]) {
+    const status = ui.connectionStatus({ ok: false, code });
+    assert.equal(status.label, "中继离线");
+    assert.equal(status.connected, false);
+    assert.match(status.message, /启动本机 PC Bridge/u);
+  }
+  const unpaired = ui.connectionStatus({ ok: true, transport: "wifi", paired: false });
+  assert.equal(unpaired.label, "未配对");
+  assert.match(unpaired.message, /配对令牌/u);
+  const disconnected = ui.connectionStatus({ ok: true, transport: null, diagnostic: {
+    manualHost: "172.19.0.1:19765", manualFailure: "not_bridge"
+  } });
+  assert.equal(disconnected.label, "未连接");
+  assert.match(disconnected.message, /172[.]19[.]0[.]1:19765.*健康响应.*手机 App 当前 IP.*TUN/u);
+  assert.match(ui.connectionStatus({ ok: true, transport: null }).message, /桥接服务/u);
+  assert.equal(ui.connectionStatus({ ok: true, transport: "usb", paired: true }).connected, true);
+});
+
 test("message router sends seven allowlisted operations only to the fixed relay, preserving UTF-8", async (t) => {
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {

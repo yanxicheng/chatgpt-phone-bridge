@@ -11,6 +11,7 @@ import { createDiscovery } from '../src/discovery.js';
 import {
   createGatewayDetector,
   isPrivateIPv4,
+  listDefaultGateways,
   parseLinuxProcRouteGateways,
   parseMacRouteGateways,
   parseWindowsRouteGateways,
@@ -188,6 +189,43 @@ test('gateway route parsers extract active private IPv4 gateways and ignore pers
   ].join('\n');
   assert.deepEqual(parseLinuxProcRouteGateways(linuxProc), ['192.168.0.1', '192.168.43.1']);
   assert.deepEqual(parseMacRouteGateways('   route to: default\n    gateway: 172.20.10.1\n'), ['172.20.10.1']);
+});
+
+test('Windows routing ignores localized labels and ranks real LAN interfaces above virtual adapters', async () => {
+  const output = [
+    '活动路由:',
+    '0.0.0.0 0.0.0.0 198.18.0.2 198.18.0.1 0',
+    '0.0.0.0 0.0.0.0 10.5.0.1 10.5.0.2 1',
+    '0.0.0.0 0.0.0.0 10.6.0.1 10.6.0.2 2',
+    '0.0.0.0 0.0.0.0 192.168.43.1 192.168.43.4 35',
+    '0.0.0.0 0.0.0.0 10.7.0.1 127.0.0.1 3',
+    '0.0.0.0 0.0.0.0 10.8.0.1 9.8.7.6 4',
+    '永久路由:',
+    '0.0.0.0 0.0.0.0 10.0.0.1 5',
+  ].join('\r\n');
+  assert.deepEqual(parseWindowsRouteGateways(output), ['10.5.0.1', '10.6.0.1', '192.168.43.1']);
+  const options = {
+    platform: 'win32',
+    exec: async (command, args) => {
+      assert.equal(command, 'route');
+      assert.deepEqual(args, ['PRINT', '0.0.0.0']);
+      return output;
+    },
+  };
+  assert.deepEqual(await listDefaultGateways({
+    ...options,
+    networkInterfaces: () => ({
+      'Meta Tunnel': [{ address: '10.5.0.2' }],
+      Ethernet: [{ address: '10.6.0.2' }],
+      WLAN: [{ address: '192.168.43.4' }],
+    }),
+  }), ['192.168.43.1', '10.6.0.1']);
+  assert.deepEqual(await listDefaultGateways({ ...options, networkInterfaces: () => ({}) }),
+    ['10.5.0.1', '10.6.0.1', '192.168.43.1']);
+  assert.deepEqual(await listDefaultGateways({
+    ...options,
+    networkInterfaces: () => ({ WireGuard: ['10.5.0.2', '10.6.0.2', '192.168.43.4'].map(address => ({ address })) }),
+  }), []);
 });
 
 test('gateway detector caches verified hotspot bridges, respects miss cooldown and invalidates on disconnect', async () => {

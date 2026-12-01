@@ -1,5 +1,5 @@
 (() => {
-  const { call, connectionLabel, describeError } = PhoneBridge;
+  const { call, connectionStatus, describeError } = PhoneBridge;
   const get = (id) => document.getElementById(id);
   const fields = get("fields");
   const host = get("host");
@@ -8,6 +8,7 @@
   const refreshButton = get("refresh");
   const feedback = get("feedback");
   let configLoaded = false;
+  let savedManualHost = "";
 
   function showFeedback(text, error = false) {
     feedback.textContent = text;
@@ -16,17 +17,19 @@
   }
 
   function updateStatus(result) {
-    const label = connectionLabel(result.ok ? result.transport : null);
+    const status = connectionStatus(result, savedManualHost);
     const connection = get("connection");
-    connection.textContent = label;
-    connection.classList.toggle("ok", label !== "未连接");
-    get("queue").textContent = `排队 ${result.ok && Number.isInteger(result.queueLength) ? result.queueLength : "—"}`;
+    connection.textContent = result.ok && !result.transport ? "未连接手机" : status.label;
+    connection.classList.toggle("ok", status.connected);
+    get("queue").textContent = "排队 " + (result.ok && Number.isInteger(result.queueLength) ? result.queueLength : "—");
+    return status.message;
   }
 
   function updateConfig(result) {
     configLoaded = true;
     fields.disabled = false;
-    host.value = typeof result.manualPhoneHost === "string" ? result.manualPhoneHost : "";
+    savedManualHost = typeof result.manualPhoneHost === "string" ? result.manualPhoneHost : "";
+    host.value = savedManualHost;
     preferTransport.value = result.preferTransport === "usb_first" ? "usb_first" : "wifi_first";
     token.value = "";
     get("token-status").textContent = result.hasToken
@@ -37,10 +40,10 @@
   async function refresh() {
     refreshButton.disabled = true;
     const [status, config] = await Promise.all([call("status"), configLoaded ? null : call("getConfig")]);
-    updateStatus(status);
     if (config?.ok) updateConfig(config);
-    const failure = [status, config].find((result) => result && !result.ok);
-    showFeedback(failure ? describeError(failure) : "", Boolean(failure));
+    const statusMessage = updateStatus(status);
+    const message = statusMessage || (config && !config.ok ? describeError(config) : "");
+    showFeedback(message, Boolean(message));
     refreshButton.disabled = false;
   }
 
@@ -61,8 +64,8 @@
     fields.disabled = false;
     if (result.ok) {
       updateConfig(result);
-      showFeedback("已保存配对设置。");
-      updateStatus(await call("status"));
+      const message = updateStatus(await call("status"));
+      showFeedback(message || "已保存配对设置。", Boolean(message));
     } else {
       showFeedback(describeError(result), true);
     }

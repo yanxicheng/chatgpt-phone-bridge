@@ -1,5 +1,5 @@
 (() => {
-  const { call, connectionLabel, conversationUrl, describeError, isSendShortcut } = PhoneBridge;
+  const { call, connectionStatus, conversationUrl, describeError, isSendShortcut } = PhoneBridge;
   const imageTypes = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/heic", "image/heif", "image/avif"];
   const element = (id) => document.getElementById(id);
   const dialog = element("panel");
@@ -326,13 +326,12 @@
   }
 
   function renderStatus(result) {
-    const label = connectionLabel(result.ok ? result.transport : null);
+    const { label, connected } = connectionStatus(result);
     for (const target of [element("connection-label"), element("pill-status")]) {
-      const text = target.id === "pill-status" ? label : `${label}${result.ok && result.paired === false ? " · 未配对" : ""}`;
-      if (target.textContent !== text) target.textContent = text;
-      target.classList.toggle("ok", label !== "未连接");
+      if (target.textContent !== label) target.textContent = label;
+      target.classList.toggle("ok", connected);
     }
-    element("compact-dot").classList.toggle("ok", label !== "未连接");
+    element("compact-dot").classList.toggle("ok", connected);
     element("toggle-full").title = `${label} · 切回完整模式`;
     const queue = result.ok && Number.isInteger(result.queueLength) ? result.queueLength : "—";
     const queueElement = element("queue");
