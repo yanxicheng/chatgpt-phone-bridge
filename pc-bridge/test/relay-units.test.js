@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,7 +16,9 @@ import {
   parseLinuxProcRouteGateways,
   parseMacRouteGateways,
   parseWindowsRouteGateways,
+  probeBridgeHealth,
 } from '../src/gateway.js';
+import { createPhoneRequester, createSourceRouter } from '../src/outbound.js';
 import { createQueue } from '../src/queue.js';
 
 const testDirectory = fileURLToPath(new URL('./', import.meta.url));
@@ -258,4 +261,134 @@ test('gateway detector caches verified hotspot bridges, respects miss cooldown a
   reachable = true;
   assert.equal(await detector.detect(), 'http://192.168.43.1:19765');
   assert.equal(probes, 3);
+});
+
+test('source router selects same-subnet or active physical route IPv4 and skips virtual/loopback/public targets', async () => {
+  let routeCalls = 0;
+  let now = 10_000;
+  const interfaces = {
+    Meta: [{ address: '198.18.0.1', netmask: '255.255.255.252', family: 'IPv4', internal: false, cidr: '198.18.0.1/30' }],
+    'vEthernet (WSL)': [{ address: '172.24.0.1', netmask: '255.255.240.0', family: 'IPv4', internal: false, cidr: '172.24.0.1/20' }],
+    utun0: [{ address: '10.196.122.1', netmask: '255.255.255.0', family: 'IPv4', internal: false, cidr: '10.196.122.1/24' }],
+    Ethernet: [{ address: '192.168.10.20', netmask: '255.255.255.0', family: 'IPv4', internal: false, cidr: '192.168.10.20/24' }],
+    WLAN: [{ address: '10.196.176.15', netmask: '255.255.240.0', family: 'IPv4', internal: false, cidr: '10.196.176.15/20' }],
+    Loopback: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', internal: true, cidr: '127.0.0.1/8' }],
+  };
+  const routeOutput = [
+    '活动路由:',
+    '网络目标        网络掩码          网关       接口   跃点数',
+    '          0.0.0.0          0.0.0.0       198.18.0.2       198.18.0.1      0',
+    '          0.0.0.0          0.0.0.0   10.196.191.254    10.196.176.15     45',
+    '          0.0.0.0          0.0.0.0     192.168.10.1    192.168.10.20     60',
+    '       10.196.0.0      255.255.0.0   10.196.191.254    10.196.176.15     45',
+    '    192.168.10.0    255.255.255.0            在链路上    192.168.10.20    281',
+  ].join('\r\n');
+  const router = createSourceRouter({
+    platform: 'win32',
+    networkInterfaces: () => interfaces,
+    exec: async (command, args) => {
+      assert.equal(command, 'route');
+      assert.deepEqual(args, ['PRINT', '-4']);
+      routeCalls += 1;
+      return routeOutput;
+    },
+    now: () => now,
+    ttlMs: 5000,
+  });
+
+  // Loopback and public destinations never bind a physical LAN source address.
+  assert.equal(await router.select('127.0.0.1'), undefined);
+  assert.equal(await router.select('::1'), undefined);
+  assert.equal(await router.select('8.8.8.8'), undefined);
+  assert.equal(routeCalls, 0);
+
+  // Same-subnet match hits physical adapter immediately without invoking route.
+  assert.equal(await router.select('192.168.10.99'), '192.168.10.20');
+  assert.equal(await router.select('10.196.180.5'), '10.196.176.15');
+  assert.equal(routeCalls, 0);
+
+  // Cross-subnet campus Wi-Fi target ignores virtual Meta/utun0 and resolves physical WLAN route, then caches.
+  assert.equal(await router.select('10.196.122.85'), '10.196.176.15');
+  assert.equal(await router.select('10.196.122.86'), '10.196.176.15');
+  assert.equal(routeCalls, 1);
+
+  router.invalidate();
+  assert.equal(await router.select('10.196.122.85'), '10.196.176.15');
+  assert.equal(routeCalls, 2);
+});
+
+test('phone requester binds physical localAddress for private IPv4 and falls back cleanly on pre-connect bind error', async () => {
+  let invalidated = 0;
+  const attempts = [];
+  const openRequest = createPhoneRequester({
+    router: {
+      select: async address => (address === '10.196.122.85' ? '10.196.176.15' : undefined),
+      invalidate: () => { invalidated += 1; },
+    },
+    request: (_url, options, onResponse) => {
+      attempts.push({ hostname: options.hostname, localAddress: options.localAddress });
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.destroy = () => {};
+        onResponse(res);
+        queueMicrotask(() => {
+          res.emit('data', Buffer.from(JSON.stringify({ ok: true, service: 'chatgpt-phone-bridge', version: 1, deviceModel: 'Xiaomi' })));
+          res.emit('end');
+        });
+      };
+      if (options.localAddress) {
+        queueMicrotask(() => req.emit('error', Object.assign(new Error('cannot bind'), { code: 'EADDRNOTAVAIL' })));
+      } else {
+        queueMicrotask(() => {
+          const socket = new EventEmitter();
+          socket.remoteAddress = '10.196.122.85';
+          socket.remotePort = 19765;
+          req.emit('socket', socket);
+          socket.emit('connect');
+        });
+      }
+      return req;
+    },
+  });
+
+  const health = await probeBridgeHealth('http://10.196.122.85:19765', { openRequest });
+  assert.deepEqual(health, { target: 'http://10.196.122.85:19765', address: '10.196.122.85', deviceModel: 'Xiaomi' });
+  assert.equal(invalidated, 1);
+  assert.deepEqual(attempts, [
+    { hostname: '10.196.122.85', localAddress: '10.196.176.15' },
+    { hostname: '10.196.122.85', localAddress: undefined },
+  ]);
+
+  // Post-connect errors must never retry even if localAddress was bound.
+  const postConnectAttempts = [];
+  const openPostConnect = createPhoneRequester({
+    router: { select: async () => '10.196.176.15', invalidate: () => {} },
+    request: (_url, options) => {
+      postConnectAttempts.push(options.localAddress);
+      const req = new EventEmitter();
+      req.destroy = () => {};
+      req.end = () => {
+        queueMicrotask(() => req.emit('error', Object.assign(new Error('reset after connect'), { code: 'EADDRNOTAVAIL' })));
+      };
+      queueMicrotask(() => {
+        const socket = new EventEmitter();
+        socket.remoteAddress = '10.196.122.85';
+        socket.remotePort = 19765;
+        req.emit('socket', socket);
+        socket.emit('connect');
+      });
+      return req;
+    },
+  });
+  let failureReason = null;
+  const failed = await probeBridgeHealth('http://10.196.122.85:19765', {
+    openRequest: openPostConnect,
+    onFailure: reason => { failureReason = reason; },
+  });
+  assert.equal(failed, null);
+  assert.equal(failureReason, 'network');
+  assert.deepEqual(postConnectAttempts, ['10.196.176.15']);
 });

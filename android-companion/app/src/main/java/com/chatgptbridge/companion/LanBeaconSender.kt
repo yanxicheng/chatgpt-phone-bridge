@@ -9,12 +9,14 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
-internal class LanBeaconSender(deviceModel: String) : AutoCloseable {
+internal class LanBeaconSender(deviceModel: String, private val broadcastAllowed: () -> Boolean) : AutoCloseable {
     private val executor = Executors.newSingleThreadScheduledExecutor { work ->
         Thread(work, "bridge-lan-beacon").apply { isDaemon = true }
     }
+    private var scheduled: ScheduledFuture<*>? = null
     private val packet = bridgeJson.toJson(JsonObject().apply {
         addProperty("service", BRIDGE_NAME)
         addProperty("version", 1)
@@ -23,11 +25,18 @@ internal class LanBeaconSender(deviceModel: String) : AutoCloseable {
         addProperty("instanceId", UUID.randomUUID().toString())
     }).toByteArray(Charsets.UTF_8)
 
-    fun start() {
-        executor.scheduleWithFixedDelay({ runCatching(::broadcast) }, 0, 3, TimeUnit.SECONDS)
+    @Synchronized
+    fun setActive(active: Boolean) {
+        if (!active) {
+            scheduled?.cancel(false)
+            scheduled = null
+        } else if (scheduled == null && !executor.isShutdown) {
+            scheduled = executor.scheduleWithFixedDelay({ runCatching(::broadcast) }, 0, 3, TimeUnit.SECONDS)
+        }
     }
 
     private fun broadcast() {
+        if (!broadcastAllowed()) return
         val limitedBroadcast = InetAddress.getByName("255.255.255.255")
         val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
         for (iface in interfaces) {
@@ -39,6 +48,7 @@ internal class LanBeaconSender(deviceModel: String) : AutoCloseable {
                     DatagramSocket(InetSocketAddress(source, 0)).use { socket ->
                         socket.broadcast = true
                         for (address in destinations) {
+                            if (!broadcastAllowed()) return
                             runCatching { socket.send(DatagramPacket(packet, packet.size, address, BEACON_PORT)) }
                         }
                     }
@@ -47,7 +57,9 @@ internal class LanBeaconSender(deviceModel: String) : AutoCloseable {
         }
     }
 
+    @Synchronized
     override fun close() {
+        setActive(false)
         executor.shutdownNow()
     }
 }

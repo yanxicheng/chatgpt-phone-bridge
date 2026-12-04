@@ -1,7 +1,7 @@
-import { request } from 'node:http';
 import { usbTarget } from './adb.js';
 import { manualTarget } from './config.js';
 import { isPrivateIPv4, probeBridgeHealth } from './gateway.js';
+import { openPhoneRequest } from './outbound.js';
 
 const connectionTimeoutMs = 2000;
 const failedTargetCooldownMs = 30_000;
@@ -25,7 +25,7 @@ function invalidResponse(statusCode) {
   };
 }
 
-function phoneRequest({ method, path, target, address, token, payload, timeoutMs, ownPort }) {
+function phoneRequest({ method, path, target, address, token, payload, timeoutMs, ownPort, openRequest = openPhoneRequest }) {
   return new Promise((resolve, reject) => {
     const url = new URL(path, target);
     const headers = { Accept: 'application/json', Host: url.host };
@@ -38,77 +38,89 @@ function phoneRequest({ method, path, target, address, token, payload, timeoutMs
     let timer;
     let statusCode;
     let dispatched = false;
-    const req = request(url, { hostname: address, method, headers, agent: false }, response => {
-      statusCode = response.statusCode;
-      const chunks = [];
-      let size = 0;
-      // Once the phone has returned one of these statuses, even a truncated body must not trigger a retry.
-      response.on('error', () => fail());
-      response.on('data', chunk => {
-        size += chunk.length;
-        if (size > maxBodyBytes) {
-          finish(invalidResponse(statusCode));
-          response.destroy();
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.on('end', () => {
-        try {
-          const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
-          if (body && typeof body === 'object' && (path === '/api/probe/ui' || typeof body.ok === 'boolean')) {
-            finish({ statusCode, body });
-            return;
-          }
-        } catch {
-          // The response is not a UTF-8 JSON phone result.
-        }
-        finish(invalidResponse(statusCode));
-      });
-    });
+    let settled = false;
 
     function finish(result) {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       resolve(result);
     }
 
     function fail(reason = 'network') {
+      if (settled) return;
       if (Object.hasOwn(protectedErrors, statusCode)) {
         finish(invalidResponse(statusCode));
         return;
       }
+      settled = true;
       clearTimeout(timer);
       reject({ dispatched, reason, timedOut: reason === 'timeout' });
     }
 
-    function deadline(ms) {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        fail('timeout');
-        req.destroy();
-      }, ms);
-    }
-
-    req.on('error', error => fail(error.code === 'ECONNREFUSED' ? 'refused' : 'network'));
-    req.on('socket', socket => {
-      socket.once('connect', () => {
+    let handle;
+    handle = openRequest(url, { hostname: address, method, headers }, {
+      onConnect(req, socket) {
         const ip = socket.remoteAddress;
         const loopback = ip === '::1' || ip?.startsWith('127.') || ip?.startsWith('::ffff:127.');
         if (loopback && socket.remotePort === ownPort()) {
           fail();
-          req.destroy();
+          handle?.destroy();
           return;
         }
         deadline(timeoutMs);
         dispatched = true;
         req.end(payload);
-      });
+      },
+      onResponse(response) {
+        statusCode = response.statusCode;
+        const chunks = [];
+        let size = 0;
+        // Once the phone has returned one of these statuses, even a truncated body must not trigger a retry.
+        response.on('error', () => fail());
+        response.on('data', chunk => {
+          size += chunk.length;
+          if (size > maxBodyBytes) {
+            finish(invalidResponse(statusCode));
+            response.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on('end', () => {
+          try {
+            const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+            if (body && typeof body === 'object' && (path === '/api/probe/ui' || typeof body.ok === 'boolean')) {
+              finish({ statusCode, body });
+              return;
+            }
+          } catch {
+            // The response is not a UTF-8 JSON phone result.
+          }
+          finish(invalidResponse(statusCode));
+        });
+      },
+      onError(error) {
+        fail(error.code === 'ECONNREFUSED' ? 'refused' : 'network');
+      },
     });
+
+    function deadline(ms) {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!dispatched) handle.invalidate();
+        fail('timeout');
+        handle.destroy();
+      }, ms);
+    }
+
     deadline(connectionTimeoutMs);
   });
 }
 
-export function createPhoneClient({ config, discovery, adb, gateway = null, now = Date.now, ownPort = () => undefined }) {
+export function createPhoneClient({
+  config, discovery, adb, gateway = null, now = Date.now, ownPort = () => undefined, openRequest = openPhoneRequest,
+}) {
   const failures = new Map();
   const verifiedTargets = new Map();
   const pendingHealth = new Map();
@@ -148,6 +160,7 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
     let reason = 'network';
     const pending = probeBridgeHealth(target, {
       ownPort,
+      openRequest,
       onFailure: failure => { reason = failure; },
     }).then(health => health?.address ? remember(health.address) : { reason })
       .finally(() => pendingHealth.delete(target));
@@ -198,7 +211,7 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
         // Reuse the verified peer address even when the target was specified as a hostname.
         const result = path === '/api/health'
           ? { statusCode: 200, body: { ok: true } }
-          : await phoneRequest({ method, path, target, address, token: settings.token, payload, timeoutMs, ownPort });
+          : await phoneRequest({ method, path, target, address, token: settings.token, payload, timeoutMs, ownPort, openRequest });
         failures.delete(target);
         return { outcome: 'done', response: { ...result, transport, target, address } };
       } catch (failure) {
@@ -291,6 +304,7 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
     return new Promise(resolve => {
       let settled = false;
       let timer;
+      let activeReq = null;
       const done = result => {
         if (settled) return;
         settled = true;
@@ -298,48 +312,14 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
         resolve(result);
       };
 
-      const req = request(url, { hostname: address, method: 'POST', headers, agent: false }, response => {
-        const statusCode = response.statusCode ?? 503;
-        const chunks = [];
-        let size = 0;
-        response.on('error', () => {
-          if (!settled) recordFailure(target, 'network', manualUrl);
-          done({
-            statusCode: 503,
-            body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Phone disconnected during file upload.' },
-            transport,
-            target,
-          });
-        });
-        response.on('data', chunk => {
-          size += chunk.length;
-          if (size > 64 * 1024) {
-            response.destroy();
-            done({ ...invalidResponse(statusCode), transport, target });
-            return;
-          }
-          chunks.push(chunk);
-        });
-        response.on('end', () => {
-          try {
-            const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
-            if (body && typeof body === 'object' && typeof body.ok === 'boolean') {
-              done({ statusCode, body, transport, target });
-              return;
-            }
-          } catch {
-            // Non-JSON response.
-          }
-          done({ ...invalidResponse(statusCode), transport, target });
-        });
-      });
-
-      const resetDeadline = ms => {
+      let handle;
+      function resetDeadline(ms) {
         clearTimeout(timer);
         timer = setTimeout(() => {
+          if (!activeReq) handle?.invalidate();
           recordFailure(target, 'timeout', manualUrl);
-          incomingRequest.unpipe(req);
-          req.destroy();
+          if (activeReq) incomingRequest.unpipe(activeReq);
+          handle?.destroy();
           done({
             statusCode: 504,
             body: { ok: false, code: 'TIMEOUT', message: 'File upload to phone timed out.' },
@@ -347,27 +327,14 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
             target,
           });
         }, ms);
-      };
+      }
 
-      req.on('error', error => {
-        if (!settled) recordFailure(target, error.code === 'ECONNREFUSED' ? 'refused' : 'network', manualUrl);
-        incomingRequest.unpipe(req);
-        done({
-          statusCode: 503,
-          body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Phone disconnected during file upload.' },
-          transport,
-          target,
-        });
-      });
-      incomingRequest.on('aborted', () => req.destroy());
-      incomingRequest.on('error', () => req.destroy());
-
-      req.on('socket', socket => {
-        socket.once('connect', () => {
+      handle = openRequest(url, { hostname: address, method: 'POST', headers }, {
+        onConnect(req, socket) {
           const ip = socket.remoteAddress;
           const loopback = ip === '::1' || ip?.startsWith('127.') || ip?.startsWith('::ffff:127.');
           if (loopback && socket.remotePort === ownPort()) {
-            req.destroy();
+            handle?.destroy();
             done({
               statusCode: 503,
               body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Refused loopback self-upload.' },
@@ -376,10 +343,70 @@ export function createPhoneClient({ config, discovery, adb, gateway = null, now 
             });
             return;
           }
+          activeReq = req;
           resetDeadline(timeoutMs);
           incomingRequest.pipe(req);
-        });
+        },
+        onResponse(response) {
+          const statusCode = response.statusCode ?? 503;
+          const chunks = [];
+          let size = 0;
+          response.on('error', () => {
+            if (!settled) recordFailure(target, 'network', manualUrl);
+            done({
+              statusCode: 503,
+              body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Phone disconnected during file upload.' },
+              transport,
+              target,
+            });
+          });
+          response.on('data', chunk => {
+            size += chunk.length;
+            if (size > 64 * 1024) {
+              response.destroy();
+              done({ ...invalidResponse(statusCode), transport, target });
+              return;
+            }
+            chunks.push(chunk);
+          });
+          response.on('end', () => {
+            try {
+              const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+              if (body && typeof body === 'object' && typeof body.ok === 'boolean') {
+                done({ statusCode, body, transport, target });
+                return;
+              }
+            } catch {
+              // Non-JSON response.
+            }
+            done({ ...invalidResponse(statusCode), transport, target });
+          });
+        },
+        onError(error) {
+          if (!settled) recordFailure(target, error.code === 'ECONNREFUSED' ? 'refused' : 'network', manualUrl);
+          if (activeReq) incomingRequest.unpipe(activeReq);
+          done({
+            statusCode: 503,
+            body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Phone disconnected during file upload.' },
+            transport,
+            target,
+          });
+        },
       });
+
+      const abortUpload = () => {
+        if (activeReq) incomingRequest.unpipe(activeReq);
+        handle?.destroy();
+        done({
+          statusCode: 503,
+          body: { ok: false, code: 'PHONE_DISCONNECTED', message: 'Upload aborted before completion.' },
+          transport,
+          target,
+        });
+      };
+      incomingRequest.on('aborted', abortUpload);
+      incomingRequest.on('error', abortUpload);
+
       resetDeadline(connectionTimeoutMs);
     });
   }

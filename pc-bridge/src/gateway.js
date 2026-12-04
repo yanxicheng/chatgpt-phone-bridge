@@ -1,35 +1,22 @@
-import { execFile } from 'node:child_process';
 import { readFile as fsReadFile } from 'node:fs/promises';
-import { request } from 'node:http';
 import { networkInterfaces as osNetworkInterfaces } from 'node:os';
+import {
+  interfacePriority,
+  isPrivateIPv4,
+  openPhoneRequest,
+  runRouteCommand,
+  windowsRouteEntries as parseActiveWindowsRoutes,
+} from './outbound.js';
+
+export { isPrivateIPv4 };
 
 const healthTimeoutMs = 800;
 const maxHealthBytes = 16 * 1024;
 
-export function isPrivateIPv4(address) {
-  const parts = typeof address === 'string' ? address.split('.') : [];
-  if (parts.length !== 4 || !parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)) {
-    return false;
-  }
-  const [a, b] = parts.map(Number);
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
-
-const virtualWindowsInterface = /(?:clash|mihomo|vethernet|hyper-v|tailscale|wireguard|zerotier|loopback|wintun)|\b(?:meta|tun|tap|wsl|tunnel|vpn)\b/i;
-const windowsWifiInterface = /\b(?:wi[\s-]?fi|wlan|wireless)\b|无线/i;
-
-function windowsRouteEntries(output) {
-  const entries = [];
-  for (const line of String(output ?? '').split(/\r?\n/)) {
-    // Persistent routes lack the interface IP column.
-    const match = /^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s*$/.exec(line);
-    if (!match) continue;
-    const [, gateway, interfaceIp, metric] = match;
-    if (isPrivateIPv4(gateway) && isPrivateIPv4(interfaceIp)) {
-      entries.push({ gateway, interfaceIp, metric: Number(metric) });
-    }
-  }
-  return entries.sort((left, right) => left.metric - right.metric);
+function windowsDefaultRouteEntries(output) {
+  return parseActiveWindowsRoutes(output).filter(
+    entry => entry.destination === '0.0.0.0' && entry.prefix === 0 && isPrivateIPv4(entry.gateway),
+  );
 }
 
 function uniqueGateways(entries) {
@@ -37,13 +24,13 @@ function uniqueGateways(entries) {
 }
 
 export function parseWindowsRouteGateways(output) {
-  return uniqueGateways(windowsRouteEntries(output));
+  return uniqueGateways(windowsDefaultRouteEntries(output));
 }
 
 function windowsInterfaceGateways(entries, interfaces) {
   const byAddress = new Map();
   for (const [name, addresses] of Object.entries(interfaces)) {
-    const rank = virtualWindowsInterface.test(name) ? 3 : windowsWifiInterface.test(name) ? 0 : 1;
+    const rank = interfacePriority(name);
     for (const { address } of addresses ?? []) {
       byAddress.set(address, Math.min(rank, byAddress.get(address) ?? rank));
     }
@@ -76,24 +63,15 @@ export function parseMacRouteGateways(output) {
   return match && isPrivateIPv4(match[1]) ? [match[1]] : [];
 }
 
-function runCommand(command, args) {
-  return new Promise((resolve, reject) => {
-    execFile(command, args, { windowsHide: true, timeout: 1500, maxBuffer: 256 * 1024 }, (error, stdout) => {
-      if (error) reject(error);
-      else resolve(stdout);
-    });
-  });
-}
-
 export async function listDefaultGateways({
   platform = process.platform,
-  exec = runCommand,
+  exec = runRouteCommand,
   readFile = path => fsReadFile(path, 'utf8'),
   networkInterfaces = osNetworkInterfaces,
 } = {}) {
   try {
     if (platform === 'win32') {
-      const entries = windowsRouteEntries(await exec('route', ['PRINT', '0.0.0.0']));
+      const entries = windowsDefaultRouteEntries(await exec('route', ['PRINT', '0.0.0.0']));
       return windowsInterfaceGateways(entries, networkInterfaces());
     }
     if (platform === 'linux') {
@@ -109,7 +87,7 @@ export async function listDefaultGateways({
 }
 
 export function probeBridgeHealth(target, {
-  timeoutMs = healthTimeoutMs, ownPort = () => undefined, onFailure = () => {},
+  timeoutMs = healthTimeoutMs, ownPort = () => undefined, onFailure = () => {}, openRequest = openPhoneRequest,
 } = {}) {
   return new Promise(resolve => {
     let settled = false;
@@ -137,61 +115,64 @@ export function probeBridgeHealth(target, {
     }
 
     // Health probes never send Authorization headers.
-    const req = request(url, { method: 'GET', headers: { Accept: 'application/json' }, agent: false }, response => {
-      if (response.statusCode !== 200) {
-        finish(null, 'not_bridge');
-        response.destroy();
-        return;
-      }
-      const chunks = [];
-      let size = 0;
-      response.on('error', () => finish(null, 'network'));
-      response.on('data', chunk => {
-        size += chunk.length;
-        if (size > maxHealthBytes) {
-          finish(null, 'not_bridge');
-          response.destroy();
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.on('end', () => {
-        try {
-          const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
-          if (body?.ok === true && body.service === 'chatgpt-phone-bridge' && body.version === 1) {
-            finish({
-              target: url.origin,
-              address,
-              deviceModel: typeof body.deviceModel === 'string' ? body.deviceModel.slice(0, 120) : '',
-            });
-            return;
-          }
-        } catch {
-          // Ignore non-bridge responses.
-        }
-        finish(null, 'not_bridge');
-      });
-    });
-
-    timer = setTimeout(() => {
-      finish(null, 'timeout');
-      req.destroy();
-    }, timeoutMs);
-
-    req.on('error', error => finish(null, error.code === 'ECONNREFUSED' ? 'refused' : 'network'));
-    req.on('socket', socket => {
-      socket.once('connect', () => {
+    let handle;
+    handle = openRequest(url, { method: 'GET', headers: { Accept: 'application/json' } }, {
+      onConnect(req, socket) {
         const ip = socket.remoteAddress;
         const loopback = ip === '::1' || ip?.startsWith('127.') || ip?.startsWith('::ffff:127.');
         if (loopback && socket.remotePort === ownPort()) {
-          req.destroy();
+          handle?.destroy();
           finish(null, 'not_bridge');
           return;
         }
         address = ip;
         req.end();
-      });
+      },
+      onResponse(response) {
+        if (response.statusCode !== 200) {
+          finish(null, 'not_bridge');
+          response.destroy();
+          return;
+        }
+        const chunks = [];
+        let size = 0;
+        response.on('error', () => finish(null, 'network'));
+        response.on('data', chunk => {
+          size += chunk.length;
+          if (size > maxHealthBytes) {
+            finish(null, 'not_bridge');
+            response.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on('end', () => {
+          try {
+            const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+            if (body?.ok === true && body.service === 'chatgpt-phone-bridge' && body.version === 1) {
+              finish({
+                target: url.origin,
+                address,
+                deviceModel: typeof body.deviceModel === 'string' ? body.deviceModel.slice(0, 120) : '',
+              });
+              return;
+            }
+          } catch {
+            // Ignore non-bridge responses.
+          }
+          finish(null, 'not_bridge');
+        });
+      },
+      onError(error) {
+        finish(null, error.code === 'ECONNREFUSED' ? 'refused' : 'network');
+      },
     });
+
+    timer = setTimeout(() => {
+      handle.invalidate();
+      finish(null, 'timeout');
+      handle.destroy();
+    }, timeoutMs);
   });
 }
 

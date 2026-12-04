@@ -10,13 +10,16 @@ import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
@@ -35,6 +38,7 @@ class MainActivity : Activity() {
     private lateinit var token: TextView
     private lateinit var accessibility: TextView
     private lateinit var lastResult: TextView
+    private lateinit var batteryStatus: TextView
     private val refresh = object : Runnable {
         override fun run() {
             refreshScreen()
@@ -71,15 +75,15 @@ class MainActivity : Activity() {
         panel.button("打开无障碍设置") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         panel.text("小米 HyperOS 若提示无障碍受限，请在系统「应用管理 → ChatGPT 手机桥接」中选择「允许受限设置」，再返回开启无障碍。", 15, gap = 8)
         panel.addView(CheckBox(this).apply {
-            text = "低亮度保持屏幕开启"
+            text = "桥接运行时，伴侣或 ChatGPT 在前台则保持亮屏"
             isChecked = state.keepScreenOn
             setOnCheckedChangeListener { _, enabled ->
                 state.setScreenPreference(enabled)
-                if (state.running) startService(Intent(this@MainActivity, BridgeForegroundService::class.java)
-                    .setAction(BridgeForegroundService.ACTION_SCREEN_PREFERENCE))
             }
         })
-        panel.text("小米 HyperOS 若主动结束桥接，可在应用信息的省电设置中选择「无限制」，并在后台保留应用。自动操作需要手机已解锁。", 15, gap = 8)
+        batteryStatus = panel.text("", 15, gap = 8)
+        panel.button("应用信息（省电策略、自启动）") { openBatterySettings(appInfoIntent()) }
+        panel.button("系统电池优化设置") { openBatterySettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         lastResult = panel.text("", 16, gap = 20)
     }
 
@@ -91,6 +95,38 @@ class MainActivity : Activity() {
     override fun onStop() {
         handler.removeCallbacks(refresh)
         super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        state.activityScreenPolicy = ::applyScreenPreference
+        applyScreenPreference()
+        refreshScreen()
+    }
+
+    override fun onPause() {
+        state.activityScreenPolicy = null
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        super.onPause()
+    }
+
+    private fun applyScreenPreference() {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (state.running && state.keepScreenOn && state.screenAvailable && screenUnlocked()) {
+            window.addFlags(flag)
+        } else {
+            window.clearFlags(flag)
+        }
+    }
+
+    private fun appInfoIntent(): Intent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+
+    private fun openBatterySettings(intent: Intent) {
+        if (runCatching { startActivity(intent) }.isFailure &&
+            runCatching { startActivity(appInfoIntent()) }.isFailure) {
+            Toast.makeText(this, "无法打开系统设置", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun startBridge(intent: Intent) {
@@ -116,6 +152,12 @@ class MainActivity : Activity() {
         }
         token.text = state.auth.token
         accessibility.text = if (ChatGptAccessibilityService.instance == null) "无障碍未启用" else "无障碍已启用"
+        val ignoringBattery = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+        batteryStatus.text = if (ignoringBattery) {
+            "电池优化：已设为无限制"
+        } else {
+            "电池优化：受限（建议在「应用信息 → 省电策略」改为无限制，并开启自启动与多任务加锁）"
+        }
         lastResult.text = "最近结果  ${state.lastResult}"
     }
 

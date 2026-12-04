@@ -115,6 +115,7 @@ Manifest V3 的 Service Worker 存在约 30 秒的空闲/请求存活上限，�
   4. USB 兜底通道（`adb.js` 检测唯一在线的物理 USB 设备，并幂等创建 `adb forward --no-rebind tcp:19766 tcp:19765`）。
   - **失效旧 IP 冷却避让**：手动地址失败后，在 30 秒内排到 UDP 发现、网关探测和 USB 之后。修改地址或同一地址连接成功会清除失败记录。
   - **无令牌预检**：每个新目标先通过 /api/health 的服务名和协议版本核验。认证请求复用通过预检的对端 IP，验证缓存最长 60 秒，连接失败立即清除。
+  - **物理网卡出站绑定（`outbound.js`）**：对私网非回环 IPv4 目标（手动地址、UDP 发现、热点网关与流式上传），自动选取同网段或当前活跃物理默认路由的真实网卡 IPv4 作为 `localAddress` 发出，避免被本机代理 TUN（如 Clash `Meta`）劫持；绝不触碰回环 USB 通道（`127.0.0.1`），且建连前绑定失败会自动失效缓存并回退系统默认路由。
   - **连接诊断**：并发状态轮询共用一次探测，/api/status 可返回不含配对令牌的 diagnostic。
 - **防自环保护**（`client.js:90-97`）：在 TCP `socket.once('connect')` 回调触发、尚未发送 HTTP 请求前，若检测到 `remoteAddress` 为回环地址且 `remotePort === ownPort()`，直接销毁连接，防止误配本机 `127.0.0.1:19765` 造成死循环。
 - **已下发不重发（At-most-once across transports）**（`client.js:36, 71-141`）：
@@ -132,7 +133,8 @@ Manifest V3 的 Service Worker 存在约 30 秒的空闲/请求存活上限，�
 - 监听 `0.0.0.0:19765`，`SynchronousQueue` + 最多 8 个后台工作线程（超出直接拒绝连接，避免线程爆炸）。
 - 单连接读取超时 `soTimeout = 5s`、总读取截止 `20s`，严格限制请求头 `<= 16 KiB` / `<= 64` 个 header、拒绝重复 header、拒绝 `transfer-encoding` / `content-encoding`，请求体上限 `25 MiB`。
 - 除 `GET /api/health` 之外的所有接口均由 `AuthManager` 用常量时间字节比较校验 `Authorization: Bearer <32位hex>`。
-- 前台服务 `BridgeForegroundService` 同时驱动 `EmbeddedHttpServer`、`LanBeaconSender`（每 3 秒发一次 UDP `19767` 发现信标）以及启动时清扫残留临时图 `TempImageStore.sweep()`。
+- 前台服务 `BridgeForegroundService` 采用带后台启动异常兜底的 `START_STICKY` 驱动 `EmbeddedHttpServer`、`LanBeaconSender`（仅在亮屏解锁且服务运行时每 3 秒发一次 UDP `19767` 发现信标，息屏自动暂停以降低后台唤醒）以及启动时清扫残留临时文件。
+- **限定前台常亮（`ScreenPolicy.kt` + `ChatGptAccessibilityService.kt`）**：开启「桥接运行时，伴侣或 ChatGPT 在前台则保持亮屏」后，`MainActivity` 通过窗口 `FLAG_KEEP_SCREEN_ON` 保持常亮，切到 `com.openai.chatgpt`（或附件发送中的系统选择器）时由无障碍服务挂载 1×1 左上角透明不可触摸 `TYPE_ACCESSIBILITY_OVERLAY`（含 `FLAG_KEEP_SCREEN_ON`，无需额外悬浮窗权限，且忽略输入法/系统弹窗事件）；切去其他应用、手动锁屏或停止桥接时立即释放。
 
 ### 2. 线程模型、排他写锁与发送状态机（`BridgePhoneApi.kt`）
 

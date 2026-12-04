@@ -277,6 +277,7 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                 if (!snapshot.click(trigger)) throw BridgeFailure(FailureCode.IMAGE_ATTACH_FAILED)
                 opened = true
                 pickerProbeUntil = deadlineAfter(60_000)
+                state.setAttachmentPickerActive(true)
                 true
             }
             waitFor(latest, FailureCode.IMAGE_ATTACH_FAILED) {
@@ -302,10 +303,12 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                 true.takeIf { snapshot.packageName == CHATGPT_PACKAGE &&
                     ChatGptUiSelectors.attachmentPreviews(snapshot.data) == existingAttachments + images.size }
             }
-            pickerProbeUntil = 0
         } catch (failure: BridgeFailure) {
             if (opened) dismissAttachmentUi(picker)
             throw failure
+        } finally {
+            pickerProbeUntil = 0
+            state.setAttachmentPickerActive(false)
         }
     }
 
@@ -324,6 +327,7 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                     if (!snapshot.click(trigger)) throw BridgeFailure(FailureCode.FILE_ATTACH_FAILED)
                     opened = true
                     pickerProbeUntil = deadlineAfter(60_000)
+                    state.setAttachmentPickerActive(true)
                     true
                 }
                 waitFor(stepDeadline, FailureCode.FILE_ATTACH_FAILED) {
@@ -348,10 +352,12 @@ internal class BridgePhoneApi(private val context: Context, private val state: P
                             ChatGptUiSelectors.attachmentPreviews(snapshot.data) > previewsBefore
                     }
                 }
-                pickerProbeUntil = 0
             } catch (failure: BridgeFailure) {
                 if (opened) dismissAttachmentUi(picker)
                 throw failure
+            } finally {
+                pickerProbeUntil = 0
+                state.setAttachmentPickerActive(false)
             }
         }
     }

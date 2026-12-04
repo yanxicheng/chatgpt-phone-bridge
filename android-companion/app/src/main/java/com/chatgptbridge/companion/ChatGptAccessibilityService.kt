@@ -5,12 +5,19 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 
@@ -25,24 +32,125 @@ internal fun Context.chatGptInstalled(): Boolean = try {
 }
 
 class ChatGptAccessibilityService : AccessibilityService() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val state by lazy { PhoneState.get(this) }
+    private val refreshScreen = Runnable { refreshKeepScreenOn() }
+    private var screenOverlay: View? = null
+    private var screenLock: PowerManager.WakeLock? = null
+    private var overlayUnavailable = false
+
     override fun onServiceConnected() {
         instance = this
+        refreshKeepScreenOn()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!state.running || !state.keepScreenOn) return
+        // Coalesce transient window events. Package lookup only reads the application root metadata.
+        mainHandler.removeCallbacks(refreshScreen)
+        mainHandler.post(refreshScreen)
+    }
+
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
-        if (instance === this) instance = null
+        disconnect()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        if (instance === this) instance = null
+        disconnect()
         super.onDestroy()
     }
 
-    internal fun foregroundPackage(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
+    private fun disconnect() {
+        if (instance === this) instance = null
+        mainHandler.removeCallbacks(refreshScreen)
+        releaseScreenHold()
+    }
+
+    private fun applicationRoot(currentWindows: List<AccessibilityWindowInfo>): AccessibilityNodeInfo? {
+        val topApp = currentWindows.asSequence().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .maxByOrNull { it.layer }
+        // A present application window with an unavailable root is not evidence about the foreground.
+        return if (topApp != null) topApp.root else if (currentWindows.isEmpty()) rootInActiveWindow else null
+    }
+
+    internal fun foregroundPackage(): String {
+        val currentWindows = windows
+        val candidates = currentWindows.map { window ->
+            WindowLayerCandidate(
+                isApplication = window.type == AccessibilityWindowInfo.TYPE_APPLICATION,
+                layer = window.layer,
+                packageName = if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    window.root?.packageName?.toString()
+                } else {
+                    null
+                },
+            )
+        }
+        val fallback = if (currentWindows.isEmpty()) rootInActiveWindow?.packageName?.toString() else null
+        return selectForegroundAppPackage(candidates, fallback).orEmpty()
+    }
+
+    internal fun refreshKeepScreenOn() {
+        if (instance !== this || !state.running || !state.keepScreenOn ||
+            !state.screenAvailable || !screenUnlocked()) {
+            releaseScreenHold()
+            return
+        }
+        if (shouldKeepScreenOn(
+                state.running, state.keepScreenOn, state.screenAvailable, foregroundPackage(),
+                packageName, state.attachmentPickerActive,
+            )) {
+            holdScreen()
+        } else {
+            releaseScreenHold()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun holdScreen() {
+        if (screenOverlay != null || screenLock?.isHeld == true) return
+        if (!overlayUnavailable) {
+            val wm = getSystemService(WindowManager::class.java)
+            val view = View(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS }
+            val params = WindowManager.LayoutParams(
+                1, 1, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            }
+            try {
+                wm.addView(view, params)
+                screenOverlay = view
+                return
+            } catch (_: RuntimeException) {
+                overlayUnavailable = true
+            }
+        }
+        // No wake-on-acquire flag. Screen off and all other state changes release this lock.
+        screenLock = runCatching {
+            getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "$packageName:bridge-keep-screen")
+                .apply { setReferenceCounted(false); acquire() }
+        }.getOrNull()
+    }
+
+    private fun releaseScreenHold() {
+        screenOverlay?.let { view ->
+            runCatching { getSystemService(WindowManager::class.java).removeViewImmediate(view) }
+        }
+        screenOverlay = null
+        screenLock?.let { if (it.isHeld) it.release() }
+        screenLock = null
+        overlayUnavailable = false
+    }
 
     internal fun back(): Boolean = screenUnlocked() && performGlobalAction(GLOBAL_ACTION_BACK)
 
@@ -80,12 +188,12 @@ class ChatGptAccessibilityService : AccessibilityService() {
         fun allowed(packageName: String) =
             packageName == CHATGPT_PACKAGE || (allowPicker && ChatGptUiSelectors.isPicker(packageName))
 
-        val activeRoot = rootInActiveWindow
-        val activePackage = activeRoot?.packageName?.toString().orEmpty()
-        if (activePackage.isNotEmpty() && !allowed(activePackage)) return null
         val currentWindows = windows
-        val roots = if (currentWindows.isEmpty()) listOfNotNull(activeRoot) else
-            currentWindows.sortedByDescending { it.layer }.mapNotNull { it.root }
+        val activeRoot = applicationRoot(currentWindows) ?: return null
+        if (!allowed(activeRoot.packageName?.toString().orEmpty())) return null
+        val roots = if (currentWindows.isEmpty()) listOf(activeRoot) else currentWindows.asSequence()
+            .filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
+            .sortedByDescending { it.layer }.mapNotNull { it.root }.toList()
         val matched = roots.filter { allowed(it.packageName?.toString().orEmpty()) }
         val packageName = matched.firstOrNull()?.packageName?.toString() ?: return null
         val nodes = mutableListOf<NativeNode>()
